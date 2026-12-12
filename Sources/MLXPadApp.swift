@@ -72,7 +72,7 @@ struct AppConfig: Codable {
             modelsDirectory: defaultModelsDir,
             port: 8080,
             uvPath: nil,
-            venvPythonPath: "\(home)/Projects/MLXPad/.venv/bin/python",
+            venvPythonPath: nil,
             ttlMinutes: 15,
             drafterMap: [:],
             roleMap: [:],
@@ -844,13 +844,14 @@ final class MLXServerStore: ObservableObject {
         let filtered = text
             .split(separator: "\n", omittingEmptySubsequences: false)
             .filter { line in
-                !(line.contains("\"GET /running HTTP/1.1\"") && line.contains("\"MLXPad ("))
+                !(line.contains("\"GET /running HTTP/1.1\"") && line.contains("\"MLXPad/"))
             }
             .joined(separator: "\n")
 
         guard !filtered.isEmpty else { return }
 
-        let formatted = formatPayloadIfNeeded(filtered)
+        let isProxyFormatted = filtered.contains("[PAYLOAD]") || filtered.contains("[RESPONSE]")
+        let formatted = isProxyFormatted ? filtered : formatPayloadIfNeeded(filtered)
         logs += formatted
         if logs.count > 40_000 {
             logs = String(logs.suffix(30_000))
@@ -862,16 +863,6 @@ final class MLXServerStore: ObservableObject {
         if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.count > 420 {
             let formatted = PayloadLogFormatter.formatLogBody(chunk, headChars: 180, tailChars: 180)
             return chunk.hasSuffix("\n") ? formatted + "\n" : formatted
-        }
-        return chunk
-    }
-
-    private func formatIncomingLogChunk(_ chunk: String) -> String {
-        let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
-        // JSON 본문이거나 긴 요청 페이로드 문자열인 경우 축약 포맷 적용
-        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.count > 420 {
-            let body = PayloadLogFormatter.formatLogBody(chunk, headChars: 180, tailChars: 180)
-            return chunk.hasSuffix("\n") ? body + "\n" : body
         }
         return chunk
     }
