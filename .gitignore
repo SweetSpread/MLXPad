@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+
+# Swift Package Manager & Xcode
+/.build
+/Packages
+xcuserdata/
+DerivedData/
+.swiftpm/configuration/registries.json
+.swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
+.netrc
+
+# Build & Packaging Artifacts
+MLXPad.app/
+AppIcon.icns
+AppIcon.iconset/
+*.zip
+
+# Local Audit / Python Temp
+audit_bundle.txt
+.venv/
+__pycache__/

@@ -1,0 +1,1523 @@
+import SwiftUI
+import AppKit
+
+// MARK: - Data Models
+
+enum ModelRole: String, Codable, CaseIterable {
+    case llm = "LLM"
+    case drafter = "Drafter"
+}
+
+enum AppLanguage: String, Codable, CaseIterable {
+    case system
+    case ko
+    case en
+
+    var isKorean: Bool {
+        switch self {
+        case .ko: return true
+        case .en: return false
+        case .system:
+            return (Locale.preferredLanguages.first ?? "en").hasPrefix("ko")
+        }
+    }
+}
+
+struct AppConfig: Codable {
+    var modelsDirectory: String
+    var port: Int
+    var uvPath: String?
+    var venvPythonPath: String?          // nil이면 자동 탐색
+    var ttlMinutes: Int?                 // 기본값: 15 (0이면 자동 언로드 비활성화)
+    var drafterMap: [String: String]     // [MainLLM: DrafterModel]
+    var roleMap: [String: ModelRole]?    // [ModelName: .llm / .drafter]
+    var isModelsExpanded: Bool?
+    var isLogsExpanded: Bool?
+    var language: AppLanguage?
+
+    var effectiveTTLMinutes: Int {
+        ttlMinutes ?? 15
+    }
+
+    var effectiveLanguage: AppLanguage {
+        language ?? .system
+    }
+
+    var effectiveVenvPythonPath: String {
+        let fm = FileManager.default
+        if let path = venvPythonPath, !path.isEmpty {
+            return path
+        }
+        let home = fm.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.mlxpad-venv/bin/python",
+            "\(home)/.venv/bin/python",
+            "\(home)/mlx-venv/bin/python",
+            "\(home)/.local/share/uv/tools/mlx-lm/bin/python",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3"
+        ]
+        if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            return found
+        }
+        return "/opt/homebrew/bin/python3"
+    }
+
+    static var `default`: AppConfig {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let fm = FileManager.default
+        let defaultModelsDir = fm.fileExists(atPath: "\(home)/Models") ? "\(home)/Models" : home
+        return AppConfig(
+            modelsDirectory: defaultModelsDir,
+            port: 8080,
+            uvPath: nil,
+            venvPythonPath: "\(home)/Projects/MLXPad/.venv/bin/python",
+            ttlMinutes: 15,
+            drafterMap: [:],
+            roleMap: [:],
+            isModelsExpanded: true,
+            isLogsExpanded: true,
+            language: .system
+        )
+    }
+}
+
+struct LlamaSwapRunningResponse: Codable {
+    struct RunningEntry: Codable {
+        let model: String
+        let state: String?
+    }
+    let running: [RunningEntry]
+}
+
+enum ServerStatus: Equatable {
+    case stopped
+    case starting
+    case running
+    case stopping
+
+    var label: String {
+        label(lang: .system)
+    }
+
+    func label(lang: AppLanguage = .system) -> String {
+        let ko = lang.isKorean
+        switch self {
+        case .stopped: return ko ? "중지됨" : "Stopped"
+        case .starting: return ko ? "시작 중..." : "Starting..."
+        case .running: return ko ? "실행 중" : "Running"
+        case .stopping: return ko ? "종료 중..." : "Stopping..."
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .stopped: return .secondary
+        case .starting, .stopping: return .orange
+        case .running: return .green
+        }
+    }
+}
+
+nonisolated func terminateSwapProcesses(on port: Int, proxyPort: Int = 18080) {
+    guard (1024...65535).contains(port) else { return }
+    let script = """
+    pkill -f "llama-swap.*mlxpad/config.yaml" 2>/dev/null || true
+    pkill -f "request_logger_proxy.py" 2>/dev/null || true
+    for target_port in \(port) \(proxyPort); do
+        for pid in $(lsof -ti :$target_port 2>/dev/null); do
+            cmd=$(ps -p "$pid" -o args= 2>/dev/null)
+            if echo "$cmd" | grep -Eq "llama-swap|mlx_lm|mlx_vlm|request_logger_proxy"; then
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+        done
+    done
+    """
+    let cleanup = Process()
+    cleanup.executableURL = URL(fileURLWithPath: "/bin/sh")
+    cleanup.arguments = ["-c", script]
+    try? cleanup.run()
+    cleanup.waitUntilExit()
+}
+
+struct SystemMemoryInfo: Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        Int(lhs.usedGB * 10) == Int(rhs.usedGB * 10) &&
+        Int(lhs.compressedGB * 10) == Int(rhs.compressedGB * 10) &&
+        Int(lhs.swapGB * 10) == Int(rhs.swapGB * 10) &&
+        lhs.pressureLevel == rhs.pressureLevel
+    }
+
+    let usedGB: Double
+    let totalGB: Double
+    let compressedGB: Double
+    let swapGB: Double
+    let pressureLevel: Int32 // 1: 정상, 2: 주의, 4: 위험
+
+    var pressureLabel: String {
+        pressureLabel(lang: .system)
+    }
+
+    func pressureLabel(lang: AppLanguage) -> String {
+        let ko = lang.isKorean
+        switch pressureLevel {
+        case 2: return ko ? "주의" : "Warning"
+        case 4: return ko ? "위험" : "Critical"
+        default: return ko ? "정상" : "Normal"
+        }
+    }
+
+    var pressureColor: Color {
+        switch pressureLevel {
+        case 2: return .orange
+        case 4: return .red
+        default: return .green
+        }
+    }
+    var ramColor: Color {
+        let ratio = totalGB > 0 ? (usedGB / totalGB) : 0
+        if ratio >= 0.85 { return .red }
+        if ratio >= 0.70 { return .orange }
+        return .secondary
+    }
+
+    var compressedColor: Color {
+        if compressedGB >= 10.0 { return .red }
+        if compressedGB >= 4.0 { return .orange }
+        return .secondary
+    }
+
+    var swapColor: Color {
+        if swapGB >= 4.0 { return .red }
+        if swapGB >= 1.0 { return .orange }
+        return .secondary
+    }
+
+    static func current() -> SystemMemoryInfo {
+        let totalBytes = Double(ProcessInfo.processInfo.physicalMemory)
+        let pageSize = Double(getpagesize())
+
+        // 1. VM 통계 (Active + Wired + Compressed)
+        var vmStats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &vmStats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+
+        var usedBytes: Double = 0
+        var compressedBytes: Double = 0
+        if result == KERN_SUCCESS {
+            let active = Double(vmStats.active_count) * pageSize
+            let wired = Double(vmStats.wire_count) * pageSize
+            compressedBytes = Double(vmStats.compressor_page_count) * pageSize
+            usedBytes = active + wired + compressedBytes
+        }
+
+        // 2. Swap 사용량
+        var swap = xsw_usage()
+        var swapSize = MemoryLayout<xsw_usage>.size
+        var swapBytes: Double = 0
+        if sysctlbyname("vm.swapusage", &swap, &swapSize, nil, 0) == 0 {
+            swapBytes = Double(swap.xsu_used)
+        }
+
+        // 3. 커널 메모리 압박도
+        var pressure: Int32 = 1
+        var pressureSize = MemoryLayout<Int32>.size
+        sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &pressureSize, nil, 0)
+
+        let gb = 1024.0 * 1024.0 * 1024.0
+        return SystemMemoryInfo(
+            usedGB: usedBytes / gb,
+            totalGB: totalBytes / gb,
+            compressedGB: compressedBytes / gb,
+            swapGB: swapBytes / gb,
+            pressureLevel: pressure
+        )
+    }
+}
+
+// MARK: - Server & State Manager
+
+@MainActor
+final class MLXServerStore: ObservableObject {
+    @Published var config: AppConfig
+    @Published var availableModels: [String] = []
+    @Published var status: ServerStatus = .stopped
+    @Published var activeModel: String? = nil
+    @Published var activeDrafter: String? = nil
+    @Published var serverPID: Int32? = nil
+    @Published var logs: String = ""
+    @Published var autoScroll: Bool = true
+    @Published var selectedFilter: String = "all"
+    @Published var isModelsExpanded: Bool = true
+    @Published var isLogsExpanded: Bool = true
+    @Published var isSwappingModel: Bool = false
+    @Published var memoryInfo: SystemMemoryInfo = .current()
+
+
+    private var process: Process?
+    private var outputPipe: Pipe?
+    private var healthTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+
+    private let proxyPort: Int = 18080
+    private var proxyProcess: Process?
+    private var proxyPipe: Pipe?
+
+    private let configURL: URL
+    private let yamlConfigURL: URL
+
+    private var memoryTask: Task<Void, Never>?
+
+    init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let appDir = appSupport.appendingPathComponent("MLXPad", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        self.configURL = appDir.appendingPathComponent("config.json")
+
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let swapDir = URL(fileURLWithPath: "\(home)/.config/mlxpad", isDirectory: true)
+        try? FileManager.default.createDirectory(at: swapDir, withIntermediateDirectories: true)
+        self.yamlConfigURL = swapDir.appendingPathComponent("config.yaml")
+
+        if let data = try? Data(contentsOf: configURL),
+           let loaded = try? JSONDecoder().decode(AppConfig.self, from: data) {
+            self.config = loaded
+            self.isModelsExpanded = loaded.isModelsExpanded ?? true
+            self.isLogsExpanded = loaded.isLogsExpanded ?? true
+        } else {
+            self.config = .default
+        }
+
+        scanModels()
+        startMemoryMonitoring()
+    }
+
+    func toggleModelsSection() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isModelsExpanded.toggle()
+        }
+        config.isModelsExpanded = isModelsExpanded
+        saveConfig()
+    }
+
+    func toggleLogsSection() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isLogsExpanded.toggle()
+        }
+        config.isLogsExpanded = isLogsExpanded
+        saveConfig()
+    }
+
+    func t(_ ko: String, _ en: String) -> String {
+        config.effectiveLanguage.isKorean ? ko : en
+    }
+
+    func setLanguage(_ lang: AppLanguage) {
+        config.language = lang
+        saveConfig()
+        objectWillChange.send()
+    }
+
+    private func startMemoryMonitoring() {
+        memoryTask?.cancel()
+        memoryTask = Task { [self] in
+            while !Task.isCancelled {
+                let latest = SystemMemoryInfo.current()
+                if latest != self.memoryInfo {
+                    self.memoryInfo = latest
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private func resolveRequestLoggerScript() -> String? {
+        if let bundledURL = Bundle.main.url(forResource: "request_logger_proxy", withExtension: "py"),
+           FileManager.default.isExecutableFile(atPath: bundledURL.path) || FileManager.default.fileExists(atPath: bundledURL.path) {
+            return bundledURL.path
+        }
+
+        let sourceDirURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let localScriptURL = sourceDirURL.appendingPathComponent("request_logger_proxy.py")
+        if FileManager.default.fileExists(atPath: localScriptURL.path) {
+            return localScriptURL.path
+        }
+
+        return nil
+    }
+
+    private func startRequestLoggerProxy() {
+        guard let scriptPath = resolveRequestLoggerScript() else {
+            appendLog("⚠️ [MLXPad] request_logger_proxy.py를 찾지 못해 18080 프록시를 생략합니다.\n")
+            return
+        }
+
+        let pythonCandidates = [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3"
+        ]
+        guard let pythonBin = pythonCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            appendLog("⚠️ [MLXPad] python3 실행 파일을 찾지 못해 18080 프록시를 생략합니다.\n")
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonBin)
+        proc.arguments = [scriptPath, String(proxyPort), String(config.port)]
+
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
+            let target = self
+            Task { @MainActor in
+                target?.appendLog(str)
+            }
+        }
+
+        proc.terminationHandler = { [weak self] _ in
+            let target = self
+            Task { @MainActor in
+                target?.proxyPipe?.fileHandleForReading.readabilityHandler = nil
+                target?.proxyProcess = nil
+                target?.proxyPipe = nil
+            }
+        }
+
+        do {
+            try proc.run()
+            self.proxyProcess = proc
+            self.proxyPipe = pipe
+            appendLog("🛰 [MLXPad] 요청 로깅 프록시 시작 (127.0.0.1:\(proxyPort) -> 127.0.0.1:\(config.port))\n")
+        } catch {
+            appendLog("⚠️ [MLXPad] 로깅 프록시 시작 실패: \(error.localizedDescription)\n")
+        }
+    }
+
+    var llmModels: [String] {
+        availableModels.filter { role(for: $0) == .llm }
+    }
+
+    var drafterModels: [String] {
+        availableModels.filter { role(for: $0) == .drafter }
+    }
+
+    func role(for model: String) -> ModelRole {
+        if let saved = config.roleMap?[model] {
+            return saved
+        }
+        let lower = model.lowercased()
+        if lower.contains("assistant") || lower.contains("draft") || lower.contains("-0.5b") || lower.contains("-1b") || lower.contains("-2b") {
+            return .drafter
+        }
+        return .llm
+    }
+
+    func setRole(for model: String, to newRole: ModelRole) {
+        var map = config.roleMap ?? [:]
+        map[model] = newRole
+        config.roleMap = map
+
+        if newRole == .llm {
+            for (mainModel, drafter) in config.drafterMap where drafter == model {
+                config.drafterMap.removeValue(forKey: mainModel)
+            }
+        } else {
+            config.drafterMap.removeValue(forKey: model)
+        }
+        saveConfig()
+    }
+
+    func saveConfig() {
+        if let data = try? JSONEncoder().encode(config) {
+            try? data.write(to: configURL)
+        }
+    }
+
+    func updatePort(_ newPortString: String) {
+        let digits = newPortString.filter { $0.isNumber }
+        guard let newPort = Int(digits), (1024...65535).contains(newPort) else { return }
+        config.port = newPort
+        saveConfig()
+    }
+
+    func updateTTL(_ newTTLString: String) {
+        let digits = newTTLString.filter { $0.isNumber }
+        if digits.isEmpty {
+            config.ttlMinutes = 0
+        } else if let minutes = Int(digits), (0...1440).contains(minutes) {
+            config.ttlMinutes = minutes
+        }
+        saveConfig()
+    }
+
+    func scanModels() {
+        let fm = FileManager.default
+        let rootURL = URL(fileURLWithPath: (config.modelsDirectory as NSString).expandingTildeInPath).standardizedFileURL
+
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            availableModels = []
+            return
+        }
+
+        var foundModels: [String] = []
+        let rootPath = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+
+        for case let fileURL as URL in enumerator {
+            guard (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+
+            let modelConfigURL = fileURL.appendingPathComponent("config.json")
+            if fm.fileExists(atPath: modelConfigURL.path) {
+                let contents = (try? fm.contentsOfDirectory(atPath: fileURL.path)) ?? []
+                let hasSafetensors = contents.contains { $0.hasSuffix(".safetensors") }
+                if hasSafetensors {
+                    let relativePath = fileURL.path.replacingOccurrences(of: rootPath, with: "")
+                    foundModels.append(relativePath)
+                }
+                enumerator.skipDescendants()
+            }
+        }
+
+        availableModels = foundModels.sorted()
+
+        var map = config.roleMap ?? [:]
+        var changed = false
+        for model in availableModels where map[model] == nil {
+            map[model] = role(for: model)
+            changed = true
+        }
+        if changed {
+            config.roleMap = map
+            saveConfig()
+        }
+    }
+
+    func selectModelsDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "MLX 모델 상위 폴더 선택"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: (config.modelsDirectory as NSString).expandingTildeInPath)
+
+        if panel.runModal() == .OK, let selected = panel.url {
+            config.modelsDirectory = selected.path
+            saveConfig()
+            scanModels()
+        }
+    }
+
+    func setDrafter(for model: String, drafter: String) {
+        if drafter.isEmpty {
+            config.drafterMap.removeValue(forKey: model)
+        } else {
+            config.drafterMap[model] = drafter
+        }
+        saveConfig()
+    }
+
+    // MARK: - llama-swap config.yaml Generation
+
+    private func resolveLlamaSwapBinary() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/llama-swap",
+            "/usr/local/bin/llama-swap"
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    func generateConfigYAML() throws {
+        let baseDir = (config.modelsDirectory as NSString).expandingTildeInPath
+        let pythonBin = (config.effectiveVenvPythonPath as NSString).expandingTildeInPath
+        let ttlSeconds = max(0, config.effectiveTTLMinutes * 60)
+
+        var lines: [String] = [
+            "# Auto-generated by MLXPad",
+            "healthCheckTimeout: 120",
+            "logLevel: info",
+            "logToStdout: \"proxy,http\"",
+            "",
+            "models:"
+        ]
+
+        for modelName in llmModels {
+            let modelPath = "\(baseDir)/\(modelName)"
+            let drafterName = config.drafterMap[modelName] ?? ""
+
+            lines.append("  \"\(modelName)\":")
+            lines.append("    useModelName: \"\(modelPath)\"")
+            if ttlSeconds > 0 {
+                lines.append("    ttl: \(ttlSeconds)")
+            }
+
+            if drafterName.isEmpty {
+                lines.append("    cmd: >")
+                lines.append("      \(pythonBin) -m mlx_lm.server")
+                lines.append("      --model \"\(modelPath)\"")
+                lines.append("      --host 127.0.0.1")
+                lines.append("      --port ${PORT}")
+            } else {
+                let drafterPath = "\(baseDir)/\(drafterName)"
+                lines.append("    cmd: >")
+                lines.append("      \(pythonBin) -m mlx_vlm.server")
+                lines.append("      --model \"\(modelPath)\"")
+                lines.append("      --draft-model \"\(drafterPath)\"")
+                lines.append("      --draft-kind mtp")
+                lines.append("      --draft-block-size 6")
+                lines.append("      --host 127.0.0.1")
+                lines.append("      --port ${PORT}")
+            }
+            lines.append("")
+        }
+
+        let yamlContent = lines.joined(separator: "\n")
+        try yamlContent.write(to: yamlConfigURL, atomically: true, encoding: .utf8)
+        appendLog("📄 [MLXPad] config.yaml 생성 완료 (\(llmModels.count)개 모델, TTL: \(config.effectiveTTLMinutes)분)\n")
+    }
+
+    // MARK: - Daemon Control
+
+    func startDaemon() {
+        Task { [self] in
+            await self.startDaemonSync()
+        }
+    }
+
+    func startDaemonSync() async {
+        if status != .stopped {
+            await stopServerSync()
+        }
+
+        scanModels()
+        guard !llmModels.isEmpty else {
+            appendLog("❌ [MLXPad] 등록할 LLM 모델이 없습니다. 모델 폴더를 확인하세요.\n")
+            return
+        }
+
+        guard let binary = resolveLlamaSwapBinary() else {
+            appendLog("❌ [MLXPad] llama-swap을 찾을 수 없습니다. (brew install mostlygeek/llama-swap/llama-swap)\n")
+            return
+        }
+
+        do {
+            try generateConfigYAML()
+        } catch {
+            appendLog("❌ [MLXPad] config.yaml 저장 실패: \(error.localizedDescription)\n")
+            return
+        }
+
+        status = .starting
+        activeModel = nil
+        activeDrafter = nil
+
+        let args = [
+            "--config", yamlConfigURL.path,
+            "--listen", "127.0.0.1:\(config.port)"
+        ]
+
+        appendLog("\n▶ [MLXPad] llama-swap 데몬 시작\n")
+        appendLog("$ \(binary) \(args.joined(separator: " "))\n\n")
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: binary)
+        proc.arguments = args
+
+        var env = ProcessInfo.processInfo.environment
+        let currentPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(currentPath)"
+        env["PYTHONUNBUFFERED"] = "1"
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
+            let target = self
+            Task { @MainActor in
+                target?.appendLog(str)
+            }
+        }
+
+        proc.terminationHandler = { [weak self] finishedProc in
+            let target = self
+            let exitCode = finishedProc.terminationStatus
+            Task { @MainActor in
+                guard let strongSelf = target else { return }
+                strongSelf.outputPipe?.fileHandleForReading.readabilityHandler = nil
+                strongSelf.healthTask?.cancel()
+                strongSelf.pollTask?.cancel()
+                strongSelf.appendLog("\n■ [MLXPad] llama-swap 종료됨 (Exit Code: \(exitCode))\n")
+                strongSelf.status = .stopped
+                strongSelf.activeModel = nil
+                strongSelf.activeDrafter = nil
+                strongSelf.serverPID = nil
+                strongSelf.process = nil
+            }
+        }
+
+        do {
+            try proc.run()
+            self.process = proc
+            self.outputPipe = pipe
+            self.serverPID = proc.processIdentifier
+            self.startHealthCheck()
+            startRequestLoggerProxy()
+        } catch {
+            self.appendLog("❌ 실행 실패: \(error.localizedDescription)\n")
+            self.status = .stopped
+        }
+    }
+
+    func loadModel(_ modelName: String) {
+        Task { [self] in
+            if self.status == .stopped {
+                await self.startDaemonSync()
+                // 데몬이 /running 응답을 줄 때까지 최대 5초 대기
+                for _ in 0..<10 {
+                    if self.status == .running { break }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            }
+            guard self.status == .running else { return }
+
+            self.isSwappingModel = true
+            defer { self.isSwappingModel = false }
+
+            self.appendLog("\n🔄 [MLXPad] 모델 로드/전환 요청: \(modelName)\n")
+            guard let url = URL(string: "http://127.0.0.1:\(self.config.port)/v1/chat/completions") else { return }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 180
+
+            let payload: [String: Any] = [
+                "model": modelName,
+                "messages": [["role": "user", "content": "hi"]],
+                "max_tokens": 1
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+            for attempt in 1...15 {
+                do {
+                    let (_, response) = try await URLSession.shared.data(for: req)
+                    if let http = response as? HTTPURLResponse {
+                        if http.statusCode == 200 {
+                            await self.fetchRunningModels()
+                            self.appendLog("✅ [MLXPad] 모델 로드 완료: \(modelName)\n")
+                            return
+                        } else if http.statusCode == 503 && attempt < 15 {
+                            self.appendLog("⏳ [MLXPad] 모델 가중치 로딩 대기 중... (\(attempt)/15)\n")
+                            try? await Task.sleep(nanoseconds: 1_000_000_000)
+                            continue
+                        } else {
+                            self.appendLog("⚠️ [MLXPad] 모델 로드 응답 오류 (HTTP \(http.statusCode), \(modelName))\n")
+                            return
+                        }
+                    }
+                } catch {
+                    self.appendLog("❌ [MLXPad] 모델 로드 실패: \(error.localizedDescription)\n")
+                    return
+                }
+            }
+        }
+    }
+
+    func stopServer() {
+        Task { [self] in
+            await self.stopServerSync()
+        }
+    }
+
+    func stopServerSync() async {
+        guard status != .stopped else { return }
+        status = .stopping
+        healthTask?.cancel()
+        pollTask?.cancel()
+        appendLog("\n⏹ [MLXPad] llama-swap 중지 요청 중...\n")
+
+        if let proxyProc = proxyProcess, proxyProc.isRunning {
+            proxyProc.terminate()
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if proxyProc.isRunning {
+                kill(proxyProc.processIdentifier, SIGKILL)
+            }
+        }
+        proxyPipe?.fileHandleForReading.readabilityHandler = nil
+        proxyProcess = nil
+        proxyPipe = nil
+
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+        }
+
+        terminateSwapProcesses(on: config.port)
+
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        status = .stopped
+        activeModel = nil
+        activeDrafter = nil
+        serverPID = nil
+        process = nil
+    }
+
+    private func startHealthCheck() {
+        healthTask?.cancel()
+        let port = config.port
+        healthTask = Task { [self] in
+            guard let url = URL(string: "http://127.0.0.1:\(port)/running") else { return }
+            for _ in 0..<40 {
+                if Task.isCancelled { return }
+                if let (_, response) = try? await URLSession.shared.data(from: url),
+                   let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                    if self.status == .starting {
+                        self.status = .running
+                        self.appendLog("✅ [MLXPad] llama-swap 준비 완료 (http://127.0.0.1:\(port))\n")
+                        self.startRunningPolling()
+                    }
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+    }
+
+    private func startRunningPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [self] in
+            while !Task.isCancelled && self.status == .running {
+                await self.fetchRunningModels()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private func fetchRunningModels() async {
+        guard status == .running,
+              let url = URL(string: "http://127.0.0.1:\(config.port)/running") else { return }
+
+        do {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
+            let decoded = try JSONDecoder().decode(LlamaSwapRunningResponse.self, from: data)
+            let loaded = decoded.running.first?.model
+            self.activeModel = loaded
+            if let loaded, let drafter = self.config.drafterMap[loaded], !drafter.isEmpty {
+                self.activeDrafter = drafter
+            } else {
+                self.activeDrafter = nil
+            }
+        } catch {
+            // 폴링 일시 실패 무시
+        }
+    }
+
+    func clearLogs() {
+        logs = ""
+    }
+
+    private func appendLog(_ text: String) {
+        let filtered = text
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { line in
+                !(line.contains("\"GET /running HTTP/1.1\"") && line.contains("\"MLXPad ("))
+            }
+            .joined(separator: "\n")
+
+        guard !filtered.isEmpty else { return }
+
+        let formatted = formatPayloadIfNeeded(filtered)
+        logs += formatted
+        if logs.count > 40_000 {
+            logs = String(logs.suffix(30_000))
+        }
+    }
+
+    private func formatPayloadIfNeeded(_ chunk: String) -> String {
+        let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.count > 420 {
+            let formatted = PayloadLogFormatter.formatLogBody(chunk, headChars: 180, tailChars: 180)
+            return chunk.hasSuffix("\n") ? formatted + "\n" : formatted
+        }
+        return chunk
+    }
+
+    private func formatIncomingLogChunk(_ chunk: String) -> String {
+        let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+        // JSON 본문이거나 긴 요청 페이로드 문자열인 경우 축약 포맷 적용
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.count > 420 {
+            let body = PayloadLogFormatter.formatLogBody(chunk, headChars: 180, tailChars: 180)
+            return chunk.hasSuffix("\n") ? body + "\n" : body
+        }
+        return chunk
+    }
+}
+
+@MainActor
+func makeMenuBarIcon(isRunning: Bool) -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let image = NSImage(size: size, flipped: false) { rect in
+        NSColor.black.setStroke()
+        NSColor.black.setFill()
+
+        let padRect = rect.insetBy(dx: 2, dy: 2)
+        let padPath = NSBezierPath(roundedRect: padRect, xRadius: 4, yRadius: 4)
+        padPath.lineWidth = 1.6
+        padPath.stroke()
+
+        let coreRect = rect.insetBy(dx: 5.5, dy: 6.2)
+        let corePath = NSBezierPath(roundedRect: coreRect, xRadius: 1.5, yRadius: 1.5)
+        if isRunning {
+            corePath.fill()
+        } else {
+            corePath.lineWidth = 1.2
+            corePath.stroke()
+        }
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
+// MARK: - Views
+
+struct DashboardView: View {
+    @ObservedObject var store: MLXServerStore
+
+    var body: some View {
+        let lang = store.config.effectiveLanguage
+
+        VStack(spacing: 12) {
+            // 1. 상단 현재 상태 카드 (항상 고정 표시)
+            GroupBox {
+                HStack(alignment: .top, spacing: 14) {
+                    Circle()
+                        .fill(store.status.color)
+                        .frame(width: 12, height: 12)
+                        .padding(.top, 4)
+                        .fixedSize()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        // 1행: 모델명 + 상태 배지 + 액션 버튼 우측 정렬
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(
+                                store.activeModel
+                                ?? (store.status == .running
+                                    ? store.t("메모리 대기 중 (요청 시 자동 로드)", "Idle in Memory (Loads on Request)")
+                                    : store.t("로드된 모델 없음", "No Model Loaded"))
+                            )
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                            Text(store.status.label(lang: lang))
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(store.status.color.opacity(0.15))
+                                .foregroundStyle(store.status.color)
+                                .clipShape(Capsule())
+                                .fixedSize()
+
+                            Spacer(minLength: 8)
+
+                            if store.status == .stopped {
+                                Button {
+                                    store.startDaemon()
+                                } label: {
+                                    Label(store.t("서버 시작", "Start Server"), systemImage: "play.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .fixedSize()
+                            } else {
+                                HStack(spacing: 8) {
+                                    Button(store.t("설정 반영 재시작", "Restart")) {
+                                        store.startDaemon()
+                                    }
+                                    .disabled(store.status == .starting || store.status == .stopping)
+                                    .fixedSize()
+
+                                    Button(role: .destructive) {
+                                        store.stopServer()
+                                    } label: {
+                                        Label(store.t("서버 종료", "Stop Server"), systemImage: "stop.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                                    .fixedSize()
+                                }
+                            }
+                        }
+
+                        // 2행: Port, TTL, RAM/압축/Swap/압력 배지, PID
+                        HStack(spacing: 12) {
+                            HStack(spacing: 4) {
+                                Text("Port:")
+                                TextField("8080", text: Binding(
+                                    get: { String(store.config.port) },
+                                    set: { store.updatePort($0) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 58)
+                                .disabled(store.status != .stopped)
+                                .help(
+                                    store.status == .stopped
+                                    ? store.t("포트 번호 입력 (1024~65535)", "Enter port number (1024-65535)")
+                                    : store.t("서버 실행 중에는 포트를 변경할 수 없습니다", "Cannot change port while server is running")
+                                )
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+
+                            HStack(spacing: 4) {
+                                Text(store.t("TTL(분):", "TTL (min):"))
+                                TextField("15", text: Binding(
+                                    get: { String(store.config.effectiveTTLMinutes) },
+                                    set: { store.updateTTL($0) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 48)
+                                .help(store.t(
+                                    "유휴 시 자동 언로드 시간(분). 0이면 자동 언로드 비활성화",
+                                    "Auto-unload idle timeout in minutes (0 to disable)"
+                                ))
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+
+                            HStack(spacing: 8) {
+                                Text(String(format: "RAM: %.1f / %.0f GB", store.memoryInfo.usedGB, store.memoryInfo.totalGB))
+                                    .foregroundStyle(store.memoryInfo.ramColor)
+                                    .fontWeight(store.memoryInfo.ramColor == .secondary ? .regular : .semibold)
+
+                                Text("·")
+
+                                Text(String(format: store.t("압축: %.1f GB", "Compressed: %.1f GB"), store.memoryInfo.compressedGB))
+                                    .foregroundStyle(store.memoryInfo.compressedColor)
+                                    .fontWeight(store.memoryInfo.compressedColor == .secondary ? .regular : .semibold)
+
+                                Text("·")
+
+                                Text(String(format: "Swap: %.1f GB", store.memoryInfo.swapGB))
+                                    .foregroundStyle(store.memoryInfo.swapColor)
+                                    .fontWeight(store.memoryInfo.swapColor == .secondary ? .regular : .semibold)
+
+                                Text(store.memoryInfo.pressureLabel(lang: lang))
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(store.memoryInfo.pressureColor.opacity(0.15))
+                                    .foregroundStyle(store.memoryInfo.pressureColor)
+                                    .clipShape(Capsule())
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                            if let pid = store.serverPID {
+                                Text("PID: \(pid)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+
+                        // 3행: Drafter 옵션 행 (설정된 경우에만 표시)
+                        if let drafter = store.activeDrafter, !drafter.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("Drafter:")
+                                    .foregroundStyle(.blue)
+                                    .fontWeight(.medium)
+                                    .fixedSize()
+
+                                Text(drafter)
+                                    .foregroundStyle(.blue)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .font(.caption)
+                        }
+                    }
+                }
+                .padding(6)
+            }
+
+            // 2. My Models 섹션 (접기/펼치기 가능)
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Button {
+                            store.toggleModelsSection()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: store.isModelsExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 12)
+                                Text("My Models")
+                                    .font(.subheadline.weight(.semibold))
+                                if !store.isModelsExpanded {
+                                    Text("(\(store.llmModels.count) LLMs · \(store.drafterModels.count) Drafters)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        if store.isModelsExpanded {
+                            Picker(store.t("카테고리", "Category"), selection: $store.selectedFilter) {
+                                Text("All (\(store.availableModels.count))").tag("all")
+                                Text("LLMs (\(store.llmModels.count))").tag("llm")
+                                Text("Drafters (\(store.drafterModels.count))").tag("drafter")
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 250)
+
+                            Button {
+                                store.scanModels()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .help(store.t("폴더 다시 스캔", "Rescan folder"))
+
+                            Button(store.t("폴더 변경...", "Change Folder...")) {
+                                store.selectModelsDirectory()
+                            }
+                            .font(.caption)
+                        } else {
+                            Text(store.config.modelsDirectory)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    if store.isModelsExpanded {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.fill")
+                                .font(.caption)
+                                .foregroundStyle(.blue)
+                            Text(store.config.modelsDirectory)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Divider()
+
+                        if store.availableModels.isEmpty {
+                            Text(store.t("지정된 폴더에서 모델 디렉터리를 찾지 못했습니다.", "No model directories found in the selected folder."))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 16)
+                        } else {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    if store.selectedFilter == "all" || store.selectedFilter == "llm" {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "cpu")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.blue)
+                                                Text("LLMs")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(.secondary)
+                                            }
+
+                                            if store.llmModels.isEmpty {
+                                                Text(store.t("등록된 LLM 모델이 없습니다.", "No LLM models found."))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.leading, 8)
+                                            } else {
+                                                ForEach(store.llmModels, id: \.self) { model in
+                                                    llmRow(for: model)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if store.selectedFilter == "all" || store.selectedFilter == "drafter" {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "bolt.horizontal.fill")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.purple)
+                                                Text("Drafters")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(.secondary)
+                                            }
+
+                                            if store.drafterModels.isEmpty {
+                                                Text(store.t("등록된 Drafter 모델이 없습니다.", "No Drafter models found."))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.leading, 8)
+                                            } else {
+                                                ForEach(store.drafterModels, id: \.self) { model in
+                                                    drafterRow(for: model)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: store.isLogsExpanded ? 210 : 420)
+                        }
+                    }
+                }
+                .padding(6)
+            }
+
+            // 3. 실시간 서버 로그 뷰어
+            GroupBox {
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button {
+                            store.toggleLogsSection()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: store.isLogsExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 12)
+                                Text(store.t("실시간 서버 로그", "Live Server Logs"))
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        if store.isLogsExpanded {
+                            Toggle(store.t("자동 스크롤", "Auto-scroll"), isOn: $store.autoScroll)
+                                .toggleStyle(.checkbox)
+                                .font(.caption)
+
+                            Button(store.t("로그 복사", "Copy Logs")) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(store.logs, forType: .string)
+                            }
+                            .font(.caption)
+
+                            Button(store.t("지우기", "Clear")) {
+                                store.clearLogs()
+                            }
+                            .font(.caption)
+                        } else if let lastLine = store.logs.split(separator: "\n").last {
+                            Text(String(lastLine))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+
+                    if store.isLogsExpanded {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                Text(store.logs.isEmpty ? store.t("대기 중...", "Waiting...") : store.logs)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .lineLimit(nil)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .id("LOG_BOTTOM")
+                            }
+                            .frame(minHeight: 160, maxHeight: .infinity)
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+                            )
+                            .onChange(of: store.logs) { _, _ in
+                                if store.autoScroll {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        proxy.scrollTo("LOG_BOTTOM", anchor: .bottom)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(6)
+            }
+
+            if !store.isModelsExpanded && !store.isLogsExpanded {
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 780, minHeight: 420)
+    }
+
+    @ViewBuilder
+    private func llmRow(for model: String) -> some View {
+        let isCurrent = (store.activeModel == model && store.status == .running)
+        let selectedDrafter = store.config.drafterMap[model] ?? ""
+        let engineTag = selectedDrafter.isEmpty ? "mlx_lm" : "mlx_vlm"
+
+        HStack(spacing: 10) {
+            Image(systemName: isCurrent ? "checkmark.circle.fill" : "cube.box")
+                .foregroundStyle(isCurrent ? .green : .blue)
+
+            Text(model)
+                .font(.system(.body, design: .monospaced))
+                .fontWeight(isCurrent ? .semibold : .regular)
+                .lineLimit(1)
+
+            Button {
+                store.setRole(for: model, to: .drafter)
+            } label: {
+                Text("LLM")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.12))
+                    .foregroundStyle(.blue)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            .buttonStyle(.plain)
+            .help(store.t("클릭하여 Drafter로 분류 변경", "Click to switch role to Drafter"))
+
+            Text(engineTag)
+                .font(.caption2)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background((selectedDrafter.isEmpty ? Color.secondary : Color.purple).opacity(0.12))
+                .foregroundStyle(selectedDrafter.isEmpty ? Color.secondary : Color.purple)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+
+            Spacer()
+
+            Picker("Drafter", selection: Binding(
+                get: { selectedDrafter },
+                set: { store.setDrafter(for: model, drafter: $0) }
+            )) {
+                Text(store.t("Drafter 없음", "No Drafter")).tag("")
+                ForEach(store.drafterModels, id: \.self) { candidate in
+                    Text(candidate).tag(candidate)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 220)
+
+            if isCurrent {
+                Text(store.t("로드됨", "Loaded"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.green)
+                    .frame(width: 64)
+            } else {
+                Button(store.activeModel == nil ? store.t("로드", "Load") : store.t("전환", "Swap")) {
+                    store.loadModel(model)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(store.status == .starting || store.status == .stopping || store.isSwappingModel)
+                .frame(width: 64)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(isCurrent ? Color.green.opacity(0.08) : Color.secondary.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func drafterRow(for model: String) -> some View {
+        let linkedLLMs = store.config.drafterMap.filter { $0.value == model }.map { $0.key }.sorted()
+
+        HStack(spacing: 10) {
+            Image(systemName: "bolt.circle")
+                .foregroundStyle(.purple)
+
+            Text(model)
+                .font(.system(.body, design: .monospaced))
+                .lineLimit(1)
+
+            Button {
+                store.setRole(for: model, to: .llm)
+            } label: {
+                Text("Drafter")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.purple.opacity(0.14))
+                    .foregroundStyle(.purple)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            .buttonStyle(.plain)
+            .help(store.t("클릭하여 LLM으로 분류 변경", "Click to switch role to LLM"))
+
+            Spacer()
+
+            if linkedLLMs.isEmpty {
+                Text(store.t("연결된 LLM 없음", "No linked LLMs"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(store.t("연결됨: \(linkedLLMs.joined(separator: ", "))", "Linked: \(linkedLLMs.joined(separator: ", "))"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.purple.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+struct MenuBarContentView: View {
+    @ObservedObject var store: MLXServerStore
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let lang = store.config.effectiveLanguage
+
+        Button(store.t("MLXPad 열기", "Open MLXPad")) {
+            openWindow(id: "dashboard")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        Divider()
+
+        if store.status == .stopped {
+            Text(store.t("llama-swap: 중지됨", "llama-swap: Not Running"))
+            Text(store.t("로드된 모델 없음", "No Models Loaded"))
+        } else {
+            Text("llama-swap: \(store.status.label(lang: lang)) (:\(String(store.config.port)))")
+            if let model = store.activeModel {
+                Text(store.t("로드됨: \(model)", "Loaded: \(model)"))
+            } else {
+                Text(store.t("대기 중 (전환 가능)", "Idle (Ready to Swap)"))
+            }
+            if let drafter = store.activeDrafter {
+                Text("Drafter: \(drafter)")
+            }
+        }
+
+        Divider()
+
+        if store.status == .stopped {
+            Button(store.t("서버 시작", "Start Server")) {
+                store.startDaemon()
+            }
+        } else {
+            Button(store.t("서버 종료", "Stop Server")) {
+                store.stopServer()
+            }
+        }
+
+        Menu(store.t("모델 로드", "Load Model")) {
+            if store.llmModels.isEmpty {
+                Text(store.t("LLM 모델 없음", "No LLM Models Found"))
+            } else {
+                ForEach(store.llmModels, id: \.self) { model in
+                    let isRunning = (store.activeModel == model && store.status == .running)
+                    let drafter = store.config.drafterMap[model]
+                    let suffix = drafter != nil ? store.t(" (+ Drafter)", " (+ Drafter)") : ""
+                    let title = "\(model)\(suffix)"
+
+                    Button {
+                        store.loadModel(model)
+                    } label: {
+                        if isRunning {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+            }
+        }
+
+        Divider()
+
+        Button(store.t("MLXPad 종료", "Quit MLXPad")) {
+            Task {
+                await store.stopServerSync()
+                NSApplication.shared.terminate(nil)
+            }
+        }
+        .keyboardShortcut("q", modifiers: .command)
+    }
+}
+
+// MARK: - App Entry & Lifecycle
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var store: MLXServerStore?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: iconURL) {
+            NSApplication.shared.applicationIconImage = image
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard let store else { return }
+        terminateSwapProcesses(on: store.config.port)
+    }
+}
+
+@main
+struct MLXPadApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @StateObject private var store = MLXServerStore()
+
+    var body: some Scene {
+        Window("MLXPad", id: "dashboard") {
+            DashboardView(store: store)
+                .onAppear {
+                    appDelegate.store = store
+                }
+        }
+        .defaultSize(width: 800, height: 640)
+
+        MenuBarExtra {
+            MenuBarContentView(store: store)
+        } label: {
+            HStack(spacing: 4) {
+                Image(nsImage: makeMenuBarIcon(isRunning: store.status == .running))
+                if let model = store.activeModel, store.status == .running {
+                    Text(model.replacingOccurrences(of: "gemma-4-", with: ""))
+                }
+            }
+        }
+        .menuBarExtraStyle(.menu)
+    }
+}
