@@ -32,7 +32,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" << 'PLIST'
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>me.on.desk.MLXPad</string>
+    <string>kr.me.deskon.MLXPad</string>
     <key>CFBundleName</key>
     <string>MLXPad</string>
     <key>CFBundlePackageType</key>
