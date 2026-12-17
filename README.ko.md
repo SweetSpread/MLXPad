@@ -2,6 +2,9 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
+
+<img width="1599" height="1348" alt="image" src="https://github.com/user-attachments/assets/39aa8929-26af-4057-927e-1db957eab1cb" />
+
 **MLXPad**는 Apple Silicon Mac에서 [`llama-swap`](https://github.com/mostlygeek/llama-swap)을 통해 로컬 MLX LLM 서버(`mlx_lm.server` / `mlx_vlm.server`)를 간편하게 제어하고 모니터링할 수 있는 네이티브 macOS 메뉴바 및 데스크톱 유틸리티입니다.
 
 ---
