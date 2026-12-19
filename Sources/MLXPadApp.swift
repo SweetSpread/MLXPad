@@ -426,14 +426,14 @@ final class MLXServerStore: ObservableObject {
 
     private func resolveRequestLoggerScript() -> String? {
         if let bundledURL = Bundle.main.url(forResource: "request_logger_proxy", withExtension: "py"),
-           FileManager.default.isExecutableFile(atPath: bundledURL.path) || FileManager.default.fileExists(atPath: bundledURL.path) {
+           FileManager.default.fileExists(atPath: bundledURL.path) {
             return bundledURL.path
         }
 
-        let sourceDirURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let localScriptURL = sourceDirURL.appendingPathComponent("request_logger_proxy.py")
-        if FileManager.default.fileExists(atPath: localScriptURL.path) {
-            return localScriptURL.path
+        let cwdScriptURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Sources/request_logger_proxy.py")
+        if FileManager.default.fileExists(atPath: cwdScriptURL.path) {
+            return cwdScriptURL.path
         }
 
         return nil
