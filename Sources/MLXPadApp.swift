@@ -8,6 +8,87 @@ enum ModelRole: String, Codable, CaseIterable {
     case drafter = "Drafter"
 }
 
+enum ModelBackend: String, Codable, CaseIterable {
+    case auto = "auto"
+    case mlxLM = "mlx_lm"
+    case mlxVLM = "mlx_vlm"
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .mlxLM: return "mlx_lm"
+        case .mlxVLM: return "mlx_vlm"
+        }
+    }
+}
+
+struct ModelMetadata: Equatable {
+    let modelType: String?
+    let hasVision: Bool
+    let isVLMOnlyDrafter: Bool
+
+    static let empty = ModelMetadata(modelType: nil, hasVision: false, isVLMOnlyDrafter: false)
+
+    static let vlmOnlyDrafterTypes: Set<String> = [
+        "gemma4_assistant",
+        "gemma4_unified_assistant",
+        "gemma4_dspark",
+        "eagle3",
+        "dspark",
+        "laguna",
+        "muse_glimmer_assistant",
+        "bailing_hybrid_mtp",
+        "mellum_mtp",
+        "nemotron_h_mtp",
+        "deepseek_v4_mtp",
+        "deepseek_v4_dspark",
+        "deepseek_v41_dspark",
+        "ernie5_5_mtp",
+        "mistral_large4_dspark",
+        "glm4_moe_lite_mtp",
+        "glm5_next_mtp",
+        "glm_moe_dsa_mtp",
+        "granite_docling_mtp",
+        "hy_v4_mtp",
+        "inkling_mtp",
+        "inkling2_dspark",
+        "qwen3_5_mtp",
+        "qwen3_dspark",
+        "qwen4_exp_mtp"
+    ]
+
+    static func load(from modelDir: URL) -> ModelMetadata {
+        let configURL = modelDir.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return .empty
+        }
+
+        let modelType = (json["model_type"] as? String)
+            ?? (json["speculators_model_type"] as? String)
+        let lowerType = (modelType ?? "").lowercased()
+
+        let hasVision = json["vision_config"] != nil
+            || lowerType.contains("_vl")
+            || lowerType.hasSuffix("vl")
+            || lowerType.contains("vlm")
+
+        let isVLMOnlyDrafter = vlmOnlyDrafterTypes.contains(lowerType)
+            || lowerType.contains("mtp")
+            || lowerType.contains("dflash")
+            || lowerType.contains("dspark")
+            || lowerType.contains("eagle")
+            || lowerType.contains("assistant")
+
+        return ModelMetadata(
+            modelType: modelType,
+            hasVision: hasVision,
+            isVLMOnlyDrafter: isVLMOnlyDrafter
+        )
+    }
+}
+
 enum AppLanguage: String, Codable, CaseIterable {
     case system
     case ko
@@ -31,6 +112,9 @@ struct AppConfig: Codable {
     var ttlMinutes: Int?                 // 기본값: 15 (0이면 자동 언로드 비활성화)
     var drafterMap: [String: String]     // [MainLLM: DrafterModel]
     var roleMap: [String: ModelRole]?    // [ModelName: .llm / .drafter]
+    var backendMap: [String: ModelBackend]? // [ModelName: .auto / .mlxLM / .mlxVLM]
+    var draftKindMap: [String: String]?     // 선택적 오버라이드 (nil이면 mlx_vlm 자동 감지)
+    var draftBlockSizeMap: [String: Int]?   // 선택적 오버라이드 (nil이면 드래프터 기본값 사용)
     var isModelsExpanded: Bool?
     var isLogsExpanded: Bool?
     var language: AppLanguage?
@@ -76,6 +160,9 @@ struct AppConfig: Codable {
             ttlMinutes: 15,
             drafterMap: [:],
             roleMap: [:],
+            backendMap: [:],
+            draftKindMap: nil,
+            draftBlockSizeMap: nil,
             isModelsExpanded: true,
             isLogsExpanded: true,
             language: .system
@@ -246,6 +333,7 @@ struct SystemMemoryInfo: Equatable {
 final class MLXServerStore: ObservableObject {
     @Published var config: AppConfig
     @Published var availableModels: [String] = []
+    @Published var modelMetadata: [String: ModelMetadata] = [:]
     @Published var status: ServerStatus = .stopped
     @Published var activeModel: String? = nil
     @Published var activeDrafter: String? = nil
@@ -419,11 +507,67 @@ final class MLXServerStore: ObservableObject {
         if let saved = config.roleMap?[model] {
             return saved
         }
+        if modelMetadata[model]?.isVLMOnlyDrafter == true {
+            return .drafter
+        }
         let lower = model.lowercased()
         if lower.contains("assistant") || lower.contains("draft") || lower.contains("-0.5b") || lower.contains("-1b") || lower.contains("-2b") {
             return .drafter
         }
         return .llm
+    }
+
+    func backendPreference(for model: String) -> ModelBackend {
+        config.backendMap?[model] ?? .auto
+    }
+
+    func setBackend(for model: String, to backend: ModelBackend) {
+        var map = config.backendMap ?? [:]
+        if backend == .auto {
+            map.removeValue(forKey: model)
+        } else {
+            map[model] = backend
+        }
+        config.backendMap = map
+        saveConfig()
+    }
+
+    func isVLMOnlyDrafter(_ drafterName: String) -> Bool {
+        if let meta = modelMetadata[drafterName], meta.isVLMOnlyDrafter {
+            return true
+        }
+        let lower = drafterName.lowercased()
+        return lower.contains("assistant")
+            || lower.contains("mtp")
+            || lower.contains("dflash")
+            || lower.contains("dspark")
+            || lower.contains("eagle")
+    }
+
+    /// 모델의 실제 실행 백엔드를 결정합니다.
+    /// `mlx-lm`은 `gemma4_assistant` 등 MTP/DFlash/Eagle3 Drafter를 지원하지 않으므로 해당 조합은 `mlx_vlm`으로 강제합니다.
+    func effectiveBackend(for model: String) -> (backend: ModelBackend, isLockedToVLM: Bool, lockReason: String?) {
+        let drafterName = config.drafterMap[model] ?? ""
+        let pref = backendPreference(for: model)
+
+        if !drafterName.isEmpty {
+            if isVLMOnlyDrafter(drafterName) {
+                let reason = modelMetadata[drafterName]?.modelType ?? drafterName
+                return (.mlxVLM, true, reason)
+            }
+            // 일반 Causal LM Drafter가 연결된 경우: 명시적 mlx_lm 선택 시에만 mlx_lm 허용, Auto는 기존 호환성상 mlx_vlm 유지
+            if pref == .mlxLM {
+                return (.mlxLM, false, nil)
+            }
+            return (.mlxVLM, false, nil)
+        }
+
+        switch pref {
+        case .mlxVLM:
+            return (.mlxVLM, false, nil)
+        case .mlxLM, .auto:
+            return (.mlxLM, false, nil)
+        }
     }
 
     func setRole(for model: String, to newRole: ModelRole) {
@@ -478,6 +622,7 @@ final class MLXServerStore: ObservableObject {
         }
 
         var foundModels: [String] = []
+        var foundMetadata: [String: ModelMetadata] = [:]
         let rootPath = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
 
         for case let fileURL as URL in enumerator {
@@ -490,11 +635,13 @@ final class MLXServerStore: ObservableObject {
                 if hasSafetensors {
                     let relativePath = fileURL.path.replacingOccurrences(of: rootPath, with: "")
                     foundModels.append(relativePath)
+                    foundMetadata[relativePath] = ModelMetadata.load(from: fileURL)
                 }
                 enumerator.skipDescendants()
             }
         }
 
+        modelMetadata = foundMetadata
         availableModels = foundModels.sorted()
 
         var map = config.roleMap ?? [:]
@@ -560,6 +707,7 @@ final class MLXServerStore: ObservableObject {
         for modelName in llmModels {
             let modelPath = "\(baseDir)/\(modelName)"
             let drafterName = config.drafterMap[modelName] ?? ""
+            let resolved = effectiveBackend(for: modelName)
 
             lines.append("  \"\(modelName)\":")
             lines.append("    useModelName: \"\(modelPath)\"")
@@ -567,20 +715,30 @@ final class MLXServerStore: ObservableObject {
                 lines.append("    ttl: \(ttlSeconds)")
             }
 
-            if drafterName.isEmpty {
+            if resolved.backend == .mlxLM {
                 lines.append("    cmd: >")
-                lines.append("      \(pythonBin) -m mlx_lm.server")
+                lines.append("      \(pythonBin) -m mlx_lm server")
                 lines.append("      --model \"\(modelPath)\"")
+                if !drafterName.isEmpty {
+                    let drafterPath = "\(baseDir)/\(drafterName)"
+                    lines.append("      --draft-model \"\(drafterPath)\"")
+                }
                 lines.append("      --host 127.0.0.1")
                 lines.append("      --port ${PORT}")
             } else {
-                let drafterPath = "\(baseDir)/\(drafterName)"
                 lines.append("    cmd: >")
                 lines.append("      \(pythonBin) -m mlx_vlm.server")
                 lines.append("      --model \"\(modelPath)\"")
-                lines.append("      --draft-model \"\(drafterPath)\"")
-                lines.append("      --draft-kind mtp")
-                lines.append("      --draft-block-size 6")
+                if !drafterName.isEmpty {
+                    let drafterPath = "\(baseDir)/\(drafterName)"
+                    lines.append("      --draft-model \"\(drafterPath)\"")
+                    if let customKind = config.draftKindMap?[modelName], !customKind.isEmpty {
+                        lines.append("      --draft-kind \(customKind)")
+                    }
+                    if let customBlockSize = config.draftBlockSizeMap?[modelName], customBlockSize > 0 {
+                        lines.append("      --draft-block-size \(customBlockSize)")
+                    }
+                }
                 lines.append("      --host 127.0.0.1")
                 lines.append("      --port ${PORT}")
             }
@@ -718,7 +876,8 @@ final class MLXServerStore: ObservableObject {
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-            for attempt in 1...15 {
+            let maxAttempts = 90
+            for attempt in 1...maxAttempts {
                 do {
                     let (_, response) = try await URLSession.shared.data(for: req)
                     if let http = response as? HTTPURLResponse {
@@ -726,8 +885,10 @@ final class MLXServerStore: ObservableObject {
                             await self.fetchRunningModels()
                             self.appendLog("✅ [MLXPad] 모델 로드 완료: \(modelName)\n")
                             return
-                        } else if http.statusCode == 503 && attempt < 15 {
-                            self.appendLog("⏳ [MLXPad] 모델 가중치 로딩 대기 중... (\(attempt)/15)\n")
+                        } else if http.statusCode == 503 && attempt < maxAttempts {
+                            if attempt == 1 || attempt % 5 == 0 {
+                                self.appendLog("⏳ [MLXPad] 모델 가중치 로딩 대기 중... (\(attempt)/\(maxAttempts)s)\n")
+                            }
                             try? await Task.sleep(nanoseconds: 1_000_000_000)
                             continue
                         } else {
@@ -1278,7 +1439,10 @@ struct DashboardView: View {
     private func llmRow(for model: String) -> some View {
         let isCurrent = (store.activeModel == model && store.status == .running)
         let selectedDrafter = store.config.drafterMap[model] ?? ""
-        let engineTag = selectedDrafter.isEmpty ? "mlx_lm" : "mlx_vlm"
+        let resolved = store.effectiveBackend(for: model)
+        let pref = store.backendPreference(for: model)
+        let isVLMModel = store.modelMetadata[model]?.hasVision == true
+        let isUsingVLM = resolved.backend == .mlxVLM
 
         HStack(spacing: 10) {
             Image(systemName: isCurrent ? "checkmark.circle.fill" : "cube.box")
@@ -1303,13 +1467,82 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             .help(store.t("클릭하여 Drafter로 분류 변경", "Click to switch role to Drafter"))
 
-            Text(engineTag)
+            if isVLMModel {
+                Text("VLM")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.teal.opacity(0.12))
+                    .foregroundStyle(.teal)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .help(store.t("비전(Vision) 입력을 지원하는 모델입니다. mlx_vlm 백엔드에서 이미지·Anthropic·Responses API를 활용할 수 있습니다.", "Vision-capable model. Select mlx_vlm for full vision, Anthropic, and Responses API support."))
+            }
+
+            if resolved.isLockedToVLM {
+                HStack(spacing: 3) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 8))
+                    Text("mlx_vlm")
+                }
                 .font(.caption2)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
-                .background((selectedDrafter.isEmpty ? Color.secondary : Color.purple).opacity(0.12))
-                .foregroundStyle(selectedDrafter.isEmpty ? Color.secondary : Color.purple)
+                .background(Color.purple.opacity(0.14))
+                .foregroundStyle(.purple)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
+                .help(store.t(
+                    "mlx_lm은 \(resolved.lockReason ?? "MTP/Assistant") Drafter를 지원하지 않아 mlx_vlm으로 고정됩니다.",
+                    "Locked to mlx_vlm because mlx_lm does not support \(resolved.lockReason ?? "MTP/Assistant") drafters."
+                ))
+            } else {
+                Menu {
+                    Button {
+                        store.setBackend(for: model, to: .auto)
+                    } label: {
+                        if pref == .auto {
+                            Label(store.t("자동 (Auto)", "Auto"), systemImage: "checkmark")
+                        } else {
+                            Text(store.t("자동 (Auto)", "Auto"))
+                        }
+                    }
+                    Button {
+                        store.setBackend(for: model, to: .mlxLM)
+                    } label: {
+                        if pref == .mlxLM {
+                            Label("mlx_lm", systemImage: "checkmark")
+                        } else {
+                            Text("mlx_lm")
+                        }
+                    }
+                    Button {
+                        store.setBackend(for: model, to: .mlxVLM)
+                    } label: {
+                        if pref == .mlxVLM {
+                            Label("mlx_vlm", systemImage: "checkmark")
+                        } else {
+                            Text("mlx_vlm")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(isUsingVLM ? "mlx_vlm" : "mlx_lm")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 7, weight: .semibold))
+                    }
+                    .font(.caption2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background((isUsingVLM ? Color.purple : Color.secondary).opacity(0.12))
+                    .foregroundStyle(isUsingVLM ? Color.purple : Color.secondary)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help(store.t(
+                    "백엔드 선택 (현재: \(pref == .auto ? "자동 → " : "")\(resolved.backend.label)). 변경 후 재시작 시 적용됩니다.",
+                    "Select backend (current: \(pref == .auto ? "Auto → " : "")\(resolved.backend.label)). Restart server to apply."
+                ))
+            }
 
             Spacer()
 

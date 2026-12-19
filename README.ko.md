@@ -1,21 +1,21 @@
 # MLXPad
 
-[English](README.md) | [한국어](README.ko.md)
+[English](README.md) | [한국어](README.ko.md) | [변경 이력](CHANGELOG.ko.md)
 
 
 <img width="1599" height="1348" alt="image" src="https://github.com/user-attachments/assets/39aa8929-26af-4057-927e-1db957eab1cb" />
 
-**MLXPad**는 Apple Silicon Mac에서 [`llama-swap`](https://github.com/mostlygeek/llama-swap)을 통해 로컬 MLX LLM 서버(`mlx_lm.server` / `mlx_vlm.server`)를 간편하게 제어하고 모니터링할 수 있는 네이티브 macOS 메뉴바 및 데스크톱 유틸리티입니다.
+**MLXPad**는 Apple Silicon Mac에서 [`llama-swap`](https://github.com/mostlygeek/llama-swap)을 통해 로컬 MLX LLM/VLM 서버(`mlx_lm server` / `mlx_vlm.server`)를 간편하게 제어하고 모니터링할 수 있는 네이티브 macOS 메뉴바 및 데스크톱 유틸리티입니다.
 
 ---
 
 ## 주요 기능
 
 - **요청 기반 모델 자동 스왑 및 유휴 언로드(TTL):** API 요청 시 필요한 모델을 `llama-swap`이 자동으로 로드하고, 설정한 유휴 시간(`TTL`)이 지나면 메모리에서 자동 언로드합니다.
-- **자동 백엔드 라우팅 (`mlx_lm` / `mlx_vlm`):** 단독 LLM 실행 시 `mlx_lm.server`로 자동 연결되며, Drafter 모델이 매핑된 경우 MTP 추론 가속을 위해 `mlx_vlm.server`로 자동 전환됩니다.
-- **Drafter 모델 매핑 (`mlx_vlm` MTP):** UI 드롭다운에서 메인 LLM에 경량 Drafter 모델을 연결해 추론 속도를 높일 수 있습니다.
+- **모델별 백엔드 선택 및 VLM 자동 감지 (`mlx_lm` / `mlx_vlm`):** 각 모델의 `config.json`을 분석해 비전 지원 모델에 `VLM` 배지를 표시하며, UI에서 모델별로 `Auto` / `mlx_lm` / `mlx_vlm`을 직접 선택할 수 있습니다. `gemma4_assistant` 등 `mlx_lm`이 지원하지 않는 MTP/DFlash/Eagle3 Drafter가 연결된 경우 자동으로 `mlx_vlm.server`로 안전하게 고정됩니다.
+- **Drafter 모델 매핑 (`mlx_vlm` 자동 감지):** UI 드롭다운에서 메인 LLM에 경량 Drafter 모델을 연결해 추론 속도를 높일 수 있습니다. `mlx_vlm.server`가 `config.json` 기반으로 `--draft-kind`(`mtp` / `dflash` / `eagle3`)와 드래프터 기본 블록 크기를 자동 감지합니다.
 - **실시간 메모리 및 압력 모니터링:** 통합 메모리(RAM) 사용량, 압축 메모리, Swap 용량 및 macOS 커널 메모리 압박도(`정상` / `주의` / `위험`)를 실시간으로 표시합니다.
-- **내장 요청 로깅 프록시 (`:18080`):** `/v1/chat/completions` 요청 본문과 응답의 앞뒤 핵심 구간만 요약해 실시간 로그 뷰어에서 확인할 수 있습니다.
+- **내장 스트리밍 요청 로깅 프록시 (`:18080`):** SSE 스트리밍(`stream: true`)을 실시간으로 중계하면서 `/v1/chat/completions`, `/v1/messages`(Anthropic), `/v1/responses`(OpenAI Responses)의 요청 본문과 응답(추론/thinking, tool calls, cached tokens 포함)을 요약해 실시간 로그 뷰어에서 확인할 수 있습니다.
 - **한/영 자동 UI 전환:** macOS 시스템 언어 설정에 따라 한국어와 영어를 자동으로 지원합니다.
 
 ---
@@ -54,18 +54,24 @@ chmod +x build_app.sh
 1. `/Applications` 또는 Spotlight(`Cmd + Space`)에서 **MLXPad**를 실행합니다.
 2. **My Models** 섹션의 **폴더 변경...** 버튼을 눌러 MLX 모델 폴더들이 모여 있는 상위 디렉터리를 지정합니다. *(각 모델 폴더 내부에 `config.json`과 `.safetensors` 파일이 있어야 인식됩니다.)*
 3. **서버 시작**을 클릭합니다. (기본 `llama-swap` 엔드포인트: `http://127.0.0.1:8080/v1`)
-4. *(선택)* 각 LLM 모델 우측 드롭다운에서 함께 사용할 **Drafter** 모델을 지정할 수 있습니다.
-5. 사용하는 OpenAI 호환 클라이언트의 Base URL을 아래 중 하나로 연결합니다.
+4. *(선택)* 각 LLM 모델 우측 드롭다운에서 함께 사용할 **Drafter** 모델을 지정하거나, 엔진 배지(`mlx_lm` / `mlx_vlm`)를 클릭해 모델별 백엔드를 선택할 수 있습니다. *(변경 후 **설정 반영 재시작** 클릭 시 적용)*
+5. 사용하는 OpenAI 또는 Anthropic 호환 클라이언트의 Base URL을 아래 중 하나로 연결합니다.
    - **직접 연결:** `http://127.0.0.1:8080/v1`
    - **요청/응답 로그 요약 확인용 프록시 연결:** `http://127.0.0.1:18080/v1`
 
-### 사용자 지정 Python 가상환경 경로 연결
+### 고급 설정 (`config.json`)
 
-다른 경로에 있는 가상환경을 사용하려면 `~/Library/Application Support/MLXPad/config.json` 파일에서 `venvPythonPath` 값을 직접 지정할 수 있습니다.
+다른 경로의 Python 가상환경을 사용하거나 모델별 Drafter 옵션을 수동으로 오버라이드하려면 `~/Library/Application Support/MLXPad/config.json` 파일을 편집할 수 있습니다.
 
 ```json
 {
-  "venvPythonPath": "/path/to/your/.venv/bin/python"
+  "venvPythonPath": "/path/to/your/.venv/bin/python",
+  "draftKindMap": {
+    "my-model": "mtp"
+  },
+  "draftBlockSizeMap": {
+    "my-model": 6
+  }
 }
 ```
 
@@ -74,7 +80,7 @@ chmod +x build_app.sh
 ## 주의사항 및 보안 안내
 
 - **로컬 전용 바인딩 (`127.0.0.1`):** `llama-swap`(`:8080`)과 로깅 프록시(`:18080`) 모두 `127.0.0.1` 루프백 인터페이스에만 바인딩되므로 외부 네트워크에서는 접근할 수 없습니다.
-- **메모리 내 페이로드 미리보기:** `:18080` 프록시를 통해 요청을 보낼 경우 `/v1/chat/completions` 요청과 응답의 앞뒤 180자가 앱 내 로그 뷰어에 표시됩니다. 디스크 파일로 저장되지는 않으나(메모리 버퍼 최대 40,000자 유지), 민감한 내용을 다룰 때는 화면 공유에 주의하시고 사용 후 **지우기** 버튼을 눌러주세요.
+- **메모리 내 페이로드 미리보기:** `:18080` 프록시를 통해 요청을 보낼 경우 `/v1/chat/completions`, `/v1/messages`, `/v1/responses` 요청과 응답(스트리밍 요약 포함)의 앞뒤 180자가 앱 내 로그 뷰어에 표시됩니다. 디스크 파일로 저장되지는 않으나(메모리 버퍼 최대 40,000자 유지), 민감한 내용을 다룰 때는 화면 공유에 주의하시고 사용 후 **지우기** 버튼을 눌러주세요.
 - **최초 실행 시 macOS 보안(Gatekeeper) 경고:** Apple Developer 유료 공증을 거치지 않은 배포본이므로, 다른 Mac에서 다운로드해 처음 실행할 때 보안 경고가 뜰 수 있습니다. `MLXPad.app` 우클릭 → **열기**를 선택하거나 터미널에서 아래 명령을 실행하세요.
   ```bash
   xattr -cr /Applications/MLXPad.app

@@ -1,18 +1,18 @@
 # MLXPad
 
-[English](README.md) | [한국어](README.ko.md)
+[English](README.md) | [한국어](README.ko.md) | [Changelog](CHANGELOG.md)
 
-**MLXPad** is a lightweight, native macOS menu bar & desktop utility for managing local MLX LLM servers (`mlx_lm.server` / `mlx_vlm.server`) via [`llama-swap`](https://github.com/mostlygeek/llama-swap) on Apple Silicon Macs.
+**MLXPad** is a lightweight, native macOS menu bar & desktop utility for managing local MLX LLM/VLM servers (`mlx_lm server` / `mlx_vlm.server`) via [`llama-swap`](https://github.com/mostlygeek/llama-swap) on Apple Silicon Macs.
 
 ---
 
 ## Features
 
 - **On-Demand Model Swapping & Idle TTL:** Automatically loads the requested model via `llama-swap` and unloads it after a configurable idle timeout (`TTL`) to free unified memory.
-- **Automatic Backend Routing (`mlx_lm` / `mlx_vlm`):** Automatically launches `mlx_lm.server` for standalone LLMs, and switches to `mlx_vlm.server` (with MTP speculative decoding) when a Drafter model is paired.
-- **Drafter Model Pairing (`mlx_vlm` MTP):** Map lightweight drafter models to main LLMs directly from the UI to accelerate speculative decoding.
+- **Per-Model Backend Selection & VLM Detection (`mlx_lm` / `mlx_vlm`):** Inspects each model's `config.json` to display a `VLM` badge for vision-capable models and lets you choose `Auto`, `mlx_lm`, or `mlx_vlm` per model directly in the UI. Models paired with `mlx_vlm`-only drafters (such as `gemma4_assistant`, MTP, DFlash, or Eagle3) are automatically locked to `mlx_vlm.server` to prevent incompatible launches.
+- **Drafter Model Pairing (`mlx_vlm` Auto-Detection):** Map lightweight drafter models to main LLMs directly from the UI to accelerate speculative decoding. `mlx_vlm.server` automatically detects `--draft-kind` (`mtp` / `dflash` / `eagle3`) and each drafter's default block size from `config.json`.
 - **Real-Time Memory & Pressure Monitor:** Live tracking of RAM usage, compressed memory, Swap, and macOS kernel memory pressure (`Normal` / `Warning` / `Critical`).
-- **Built-In Request Logging Proxy (`:18080`):** Inspect formatted head/tail previews of `/v1/chat/completions` request payloads and responses without flooding logs.
+- **Built-In Streaming Request Logging Proxy (`:18080`):** Real-time chunked SSE passthrough (`stream: true`) with formatted head/tail previews for `/v1/chat/completions`, `/v1/messages` (Anthropic), and `/v1/responses` (OpenAI Responses), including reasoning/thinking blocks, tool calls, and cached token usage.
 - **Native Bilingual UI:** Automatically adapts to macOS system language (`English` / `한국어`).
 
 ---
@@ -51,18 +51,24 @@ The build script generates the app icon, compiles the Swift release binary, bund
 1. Launch **MLXPad** from `/Applications` or Spotlight (`Cmd + Space`).
 2. Click **Change Folder...** in the **My Models** section and select the root directory containing your MLX model folders (each model folder must contain `config.json` and `.safetensors` weights).
 3. Click **Start Server** (default `llama-swap` endpoint: `http://127.0.0.1:8080/v1`).
-4. *(Optional)* Pair a **Drafter** model using the dropdown next to any LLM row.
-5. Point your OpenAI-compatible client to:
+4. *(Optional)* Pair a **Drafter** model using the dropdown next to any LLM row, or click the engine badge (`mlx_lm` / `mlx_vlm`) to switch the backend per model (click **Restart** to apply changes).
+5. Point your OpenAI- or Anthropic-compatible client to:
    - **Direct endpoint:** `http://127.0.0.1:8080/v1`
    - **With request/response payload logging:** `http://127.0.0.1:18080/v1`
 
-### Customizing the Python Interpreter Path
+### Advanced Configuration (`config.json`)
 
-If your MLX virtual environment is located elsewhere, edit `~/Library/Application Support/MLXPad/config.json` and set `venvPythonPath`:
+You can customize the Python interpreter path or optional per-model drafter overrides in `~/Library/Application Support/MLXPad/config.json`:
 
 ```json
 {
-  "venvPythonPath": "/path/to/your/.venv/bin/python"
+  "venvPythonPath": "/path/to/your/.venv/bin/python",
+  "draftKindMap": {
+    "my-model": "mtp"
+  },
+  "draftBlockSizeMap": {
+    "my-model": 6
+  }
 }
 ```
 
@@ -71,7 +77,7 @@ If your MLX virtual environment is located elsewhere, edit `~/Library/Applicatio
 ## Notes & Security Considerations
 
 - **Localhost Only (`127.0.0.1`):** Both `llama-swap` (`:8080`) and the logging proxy (`:18080`) bind strictly to `127.0.0.1` and are never exposed to external networks.
-- **In-Memory Payload Preview:** When routing requests through `:18080`, the first and last 180 characters of `/v1/chat/completions` payloads and responses are shown in the UI log viewer (held in memory only, up to 40,000 characters, and not written to disk). Avoid screen sharing while sending sensitive prompts, or click **Clear** afterward.
+- **In-Memory Payload Preview:** When routing requests through `:18080`, the first and last 180 characters of `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` payloads and responses (including streaming summaries) are shown in the UI log viewer (held in memory only, up to 40,000 characters, and not written to disk). Avoid screen sharing while sending sensitive prompts, or click **Clear** afterward.
 - **Gatekeeper Warning on First Launch:** Because pre-built releases are not notarized with an Apple Developer ID certificate, macOS may block initial execution. Right-click `MLXPad.app` → **Open**, or run:
   ```bash
   xattr -cr /Applications/MLXPad.app
