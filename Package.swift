@@ -9,7 +9,8 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "MLXPad",
-            path: "Sources"
+            path: "Sources",
+            exclude: ["request_logger_proxy.py"]
         )
     ]
 )

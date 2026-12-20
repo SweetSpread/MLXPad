@@ -22,12 +22,24 @@ enum ModelBackend: String, Codable, CaseIterable {
     }
 }
 
+enum MemoryProtectionMode: String, Codable, CaseIterable {
+    case auto = "auto"
+    case manual = "manual"
+}
+
+struct ResolvedMemoryOptions: Equatable {
+    let kvBits: Int?
+    let promptCacheSize: Int?
+    let prefillStepSize: Int?
+}
+
 struct ModelMetadata: Equatable {
     let modelType: String?
     let hasVision: Bool
     let isVLMOnlyDrafter: Bool
+    let sizeGB: Double
 
-    static let empty = ModelMetadata(modelType: nil, hasVision: false, isVLMOnlyDrafter: false)
+    static let empty = ModelMetadata(modelType: nil, hasVision: false, isVLMOnlyDrafter: false, sizeGB: 0)
 
     static let vlmOnlyDrafterTypes: Set<String> = [
         "gemma4_assistant",
@@ -81,10 +93,25 @@ struct ModelMetadata: Equatable {
             || lowerType.contains("eagle")
             || lowerType.contains("assistant")
 
+        let fm = FileManager.default
+        let fileURLs = (try? fm.contentsOfDirectory(
+            at: modelDir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let totalBytes = fileURLs.reduce(Int64(0)) { acc, url in
+            guard url.pathExtension == "safetensors",
+                  let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            else { return acc }
+            return acc + Int64(size)
+        }
+        let sizeGB = Double(totalBytes) / (1024.0 * 1024.0 * 1024.0)
+
         return ModelMetadata(
             modelType: modelType,
             hasVision: hasVision,
-            isVLMOnlyDrafter: isVLMOnlyDrafter
+            isVLMOnlyDrafter: isVLMOnlyDrafter,
+            sizeGB: sizeGB
         )
     }
 }
@@ -118,6 +145,10 @@ struct AppConfig: Codable {
     var isModelsExpanded: Bool?
     var isLogsExpanded: Bool?
     var language: AppLanguage?
+    var memoryProtectionMode: MemoryProtectionMode?
+    var kvBits: Int?
+    var promptCacheSize: Int?
+    var prefillStepSize: Int?
 
     var effectiveTTLMinutes: Int {
         ttlMinutes ?? 15
@@ -125,6 +156,10 @@ struct AppConfig: Codable {
 
     var effectiveLanguage: AppLanguage {
         language ?? .system
+    }
+
+    var effectiveMemoryProtectionMode: MemoryProtectionMode {
+        memoryProtectionMode ?? .auto
     }
 
     var effectiveVenvPythonPath: String {
@@ -165,7 +200,11 @@ struct AppConfig: Codable {
             draftBlockSizeMap: nil,
             isModelsExpanded: true,
             isLogsExpanded: true,
-            language: .system
+            language: .system,
+            memoryProtectionMode: .auto,
+            kvBits: nil,
+            promptCacheSize: nil,
+            prefillStepSize: nil
         )
     }
 }
@@ -343,6 +382,7 @@ final class MLXServerStore: ObservableObject {
     @Published var selectedFilter: String = "all"
     @Published var isModelsExpanded: Bool = true
     @Published var isLogsExpanded: Bool = true
+    @Published var showMemorySettings: Bool = false
     @Published var isSwappingModel: Bool = false
     @Published var memoryInfo: SystemMemoryInfo = .current()
 
@@ -572,6 +612,60 @@ final class MLXServerStore: ObservableObject {
         }
     }
 
+    func setMemoryProtectionMode(_ mode: MemoryProtectionMode) {
+        config.memoryProtectionMode = mode
+        saveConfig()
+        objectWillChange.send()
+    }
+
+    func setKVBits(_ bits: Int?) {
+        config.kvBits = bits
+        saveConfig()
+        objectWillChange.send()
+    }
+
+    func setPromptCacheSize(_ size: Int?) {
+        config.promptCacheSize = size
+        saveConfig()
+        objectWillChange.send()
+    }
+
+    func setPrefillStepSize(_ step: Int?) {
+        config.prefillStepSize = step
+        saveConfig()
+        objectWillChange.send()
+    }
+
+    func resolvedMemoryOptions(for model: String, backend: ModelBackend, hasDrafter: Bool) -> ResolvedMemoryOptions {
+        if config.effectiveMemoryProtectionMode == .manual {
+            // mlx-vlm #2093: avoid --kv-bits when paired with a drafter
+            let kvBits = (backend == .mlxVLM && hasDrafter) ? nil : config.kvBits
+            let promptCacheSize = (backend == .mlxLM) ? config.promptCacheSize : nil
+            return ResolvedMemoryOptions(
+                kvBits: kvBits,
+                promptCacheSize: promptCacheSize,
+                prefillStepSize: config.prefillStepSize
+            )
+        }
+
+        let totalRAMGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+        let modelGB = modelMetadata[model]?.sizeGB ?? 0
+        let drafterGB = hasDrafter ? (modelMetadata[config.drafterMap[model] ?? ""]?.sizeGB ?? 0) : 0
+        let ratio = totalRAMGB > 0 ? ((modelGB + drafterGB) / totalRAMGB) : 0
+
+        if ratio >= 0.55 {
+            let kvBits = (backend == .mlxVLM && hasDrafter) ? nil : 8
+            let promptCacheSize = (backend == .mlxLM) ? 1 : nil
+            return ResolvedMemoryOptions(kvBits: kvBits, promptCacheSize: promptCacheSize, prefillStepSize: 512)
+        } else if ratio >= 0.35 {
+            let promptCacheSize = (backend == .mlxLM) ? 2 : nil
+            return ResolvedMemoryOptions(kvBits: nil, promptCacheSize: promptCacheSize, prefillStepSize: 512)
+        } else {
+            let promptCacheSize = (backend == .mlxLM) ? 4 : nil
+            return ResolvedMemoryOptions(kvBits: nil, promptCacheSize: promptCacheSize, prefillStepSize: nil)
+        }
+    }
+
     func setRole(for model: String, to newRole: ModelRole) {
         var map = config.roleMap ?? [:]
         map[model] = newRole
@@ -709,7 +803,9 @@ final class MLXServerStore: ObservableObject {
         for modelName in llmModels {
             let modelPath = "\(baseDir)/\(modelName)"
             let drafterName = config.drafterMap[modelName] ?? ""
+            let hasDrafter = !drafterName.isEmpty
             let resolved = effectiveBackend(for: modelName)
+            let memOpts = resolvedMemoryOptions(for: modelName, backend: resolved.backend, hasDrafter: hasDrafter)
 
             lines.append("  \"\(modelName)\":")
             lines.append("    useModelName: \"\(modelPath)\"")
@@ -724,6 +820,15 @@ final class MLXServerStore: ObservableObject {
                 if !drafterName.isEmpty {
                     let drafterPath = "\(baseDir)/\(drafterName)"
                     lines.append("      --draft-model \"\(drafterPath)\"")
+                }
+                if let prefill = memOpts.prefillStepSize {
+                    lines.append("      --prefill-step-size \(prefill)")
+                }
+                if let cacheSize = memOpts.promptCacheSize {
+                    lines.append("      --prompt-cache-size \(cacheSize)")
+                }
+                if let kv = memOpts.kvBits {
+                    lines.append("      --kv-bits \(kv)")
                 }
                 lines.append("      --host 127.0.0.1")
                 lines.append("      --port ${PORT}")
@@ -741,6 +846,12 @@ final class MLXServerStore: ObservableObject {
                         lines.append("      --draft-block-size \(customBlockSize)")
                     }
                 }
+                if let prefill = memOpts.prefillStepSize {
+                    lines.append("      --prefill-step-size \(prefill)")
+                }
+                if let kv = memOpts.kvBits {
+                    lines.append("      --kv-bits \(kv)")
+                }
                 lines.append("      --host 127.0.0.1")
                 lines.append("      --port ${PORT}")
             }
@@ -750,7 +861,8 @@ final class MLXServerStore: ObservableObject {
         let yamlContent = lines.joined(separator: "\n")
         try yamlContent.write(to: yamlConfigURL, atomically: true, encoding: .utf8)
         self.registeredModels = Set(llmModels)
-        appendLog("📄 [MLXPad] config.yaml 생성 완료 (\(llmModels.count)개 모델, TTL: \(config.effectiveTTLMinutes)분)\n")
+        let memModeLabel = config.effectiveMemoryProtectionMode == .auto ? "Auto" : "Manual"
+        appendLog("📄 [MLXPad] config.yaml 생성 완료 (\(llmModels.count)개 모델, TTL: \(config.effectiveTTLMinutes)분, 메모리 보호: \(memModeLabel))\n")
     }
 
     // MARK: - Daemon Control
@@ -1072,7 +1184,7 @@ func makeMenuBarIcon(isRunning: Bool) -> NSImage {
 
 struct DashboardView: View {
     @ObservedObject var store: MLXServerStore
-
+    
     var body: some View {
         let lang = store.config.effectiveLanguage
 
@@ -1171,6 +1283,19 @@ struct DashboardView: View {
                                 ))
                             }
                             .fixedSize(horizontal: true, vertical: false)
+
+                            Button {
+                                store.showMemorySettings.toggle()
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help(store.t("메모리 보호 옵션 (Auto / Manual)", "Memory Protection Options (Auto / Manual)"))
+                            .popover(isPresented: $store.showMemorySettings, arrowEdge: .bottom) {
+                                memorySettingsPopover
+                            }
 
                             HStack(spacing: 8) {
                                 Text(String(format: "RAM: %.1f / %.0f GB", store.memoryInfo.usedGB, store.memoryInfo.totalGB))
@@ -1449,6 +1574,92 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
+    private var memorySettingsPopover: some View {
+        let mode = store.config.effectiveMemoryProtectionMode
+        VStack(alignment: .leading, spacing: 10) {
+            Text(store.t("메모리 보호 옵션", "Memory Protection"))
+                .font(.headline)
+
+            Picker(store.t("모드", "Mode"), selection: Binding(
+                get: { mode },
+                set: { store.setMemoryProtectionMode($0) }
+            )) {
+                Text(store.t("자동 추천 (Auto)", "Auto")).tag(MemoryProtectionMode.auto)
+                Text(store.t("수동 설정 (Manual)", "Manual")).tag(MemoryProtectionMode.manual)
+            }
+            .pickerStyle(.segmented)
+
+            if mode == .auto {
+                let totalGB = Int(store.memoryInfo.totalGB.rounded())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(store.t("총 RAM \(totalGB)GB 대비 모델 용량 비율로 자동 적용됩니다:", "Auto-applied by model size / \(totalGB)GB RAM ratio:"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("• < 35%: cache 4, prefill default, KV Off")
+                    Text("• 35–55%: cache 2, prefill 512, KV Off")
+                    Text("• ≥ 55%: cache 1, prefill 512, KV 8-bit*")
+                    Text(store.t("* Drafter 연결 mlx_vlm 모델은 KV 양자화 자동 제외", "* KV quantization skipped on mlx_vlm + Drafter"))
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption2)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        Text("KV Cache:")
+                            .font(.caption)
+                        Picker("", selection: Binding(
+                            get: { store.config.kvBits ?? 0 },
+                            set: { store.setKVBits($0 == 0 ? nil : $0) }
+                        )) {
+                            Text("Off (FP16)").tag(0)
+                            Text("8-bit").tag(8)
+                            Text("4-bit").tag(4)
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                    }
+                    GridRow {
+                        Text("Prompt Cache (mlx_lm):")
+                            .font(.caption)
+                        Picker("", selection: Binding(
+                            get: { store.config.promptCacheSize ?? 0 },
+                            set: { store.setPromptCacheSize($0 == 0 ? nil : $0) }
+                        )) {
+                            Text("Default (10)").tag(0)
+                            Text("1").tag(1)
+                            Text("2").tag(2)
+                            Text("4").tag(4)
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                    }
+                    GridRow {
+                        Text("Prefill Step:")
+                            .font(.caption)
+                        Picker("", selection: Binding(
+                            get: { store.config.prefillStepSize ?? 0 },
+                            set: { store.setPrefillStepSize($0 == 0 ? nil : $0) }
+                        )) {
+                            Text("Default").tag(0)
+                            Text("512").tag(512)
+                            Text("1024").tag(1024)
+                            Text("2048").tag(2048)
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                    }
+                }
+            }
+
+            Text(store.t("변경 후 '설정 반영 재시작'을 누르면 적용됩니다.", "Click 'Restart' to apply changes."))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
+    @ViewBuilder
     private func llmRow(for model: String) -> some View {
         let isCurrent = (store.activeModel == model && store.status == .running)
         let selectedDrafter = store.config.drafterMap[model] ?? ""
@@ -1456,6 +1667,7 @@ struct DashboardView: View {
         let pref = store.backendPreference(for: model)
         let isVLMModel = store.modelMetadata[model]?.hasVision == true
         let isUsingVLM = resolved.backend == .mlxVLM
+        let modelSizeGB = store.modelMetadata[model]?.sizeGB ?? 0
 
         HStack(spacing: 10) {
             Image(systemName: isCurrent ? "checkmark.circle.fill" : "cube.box")
@@ -1489,6 +1701,16 @@ struct DashboardView: View {
                     .foregroundStyle(.teal)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .help(store.t("비전(Vision) 입력을 지원하는 모델입니다. mlx_vlm 백엔드에서 이미지·Anthropic·Responses API를 활용할 수 있습니다.", "Vision-capable model. Select mlx_vlm for full vision, Anthropic, and Responses API support."))
+            }
+
+            if modelSizeGB > 0 {
+                Text(String(format: "%.1f GB", modelSizeGB))
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.10))
+                    .foregroundStyle(.secondary)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
             }
 
             if resolved.isLockedToVLM {
