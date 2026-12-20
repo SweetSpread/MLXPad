@@ -351,6 +351,7 @@ final class MLXServerStore: ObservableObject {
     private var outputPipe: Pipe?
     private var healthTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var registeredModels: Set<String> = []
 
     private let proxyPort: Int = 18080
     private var proxyProcess: Process?
@@ -446,6 +447,7 @@ final class MLXServerStore: ObservableObject {
         }
 
         let pythonCandidates = [
+            (config.effectiveVenvPythonPath as NSString).expandingTildeInPath,
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
             "/usr/bin/python3"
@@ -747,6 +749,7 @@ final class MLXServerStore: ObservableObject {
 
         let yamlContent = lines.joined(separator: "\n")
         try yamlContent.write(to: yamlConfigURL, atomically: true, encoding: .utf8)
+        self.registeredModels = Set(llmModels)
         appendLog("📄 [MLXPad] config.yaml 생성 완료 (\(llmModels.count)개 모델, TTL: \(config.effectiveTTLMinutes)분)\n")
     }
 
@@ -830,6 +833,7 @@ final class MLXServerStore: ObservableObject {
                 strongSelf.activeDrafter = nil
                 strongSelf.serverPID = nil
                 strongSelf.process = nil
+                strongSelf.registeredModels.removeAll()
             }
         }
 
@@ -857,6 +861,14 @@ final class MLXServerStore: ObservableObject {
                 }
             }
             guard self.status == .running else { return }
+
+            if !self.registeredModels.isEmpty && !self.registeredModels.contains(modelName) {
+                self.appendLog(self.t(
+                    "⚠️ [MLXPad] 실행 중인 llama-swap의 config.yaml에 새 모델이 아직 등록되지 않았습니다. '설정 반영 재시작'을 이용해 주세요. (\(modelName))\n",
+                    "⚠️ [MLXPad] Model is not registered in the running llama-swap config.yaml yet. Please click 'Restart' to apply changes. (\(modelName))\n"
+                ))
+                return
+            }
 
             self.isSwappingModel = true
             defer { self.isSwappingModel = false }
@@ -944,6 +956,7 @@ final class MLXServerStore: ObservableObject {
         activeDrafter = nil
         serverPID = nil
         process = nil
+        registeredModels.removeAll()
     }
 
     private func startHealthCheck() {
