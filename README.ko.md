@@ -14,6 +14,8 @@
 - **요청 기반 모델 자동 스왑 및 유휴 언로드(TTL):** API 요청 시 필요한 모델을 `llama-swap`이 자동으로 로드하고, 설정한 유휴 시간(`TTL`)이 지나면 메모리에서 자동 언로드합니다.
 - **모델별 백엔드 선택 및 VLM 자동 감지 (`mlx_lm` / `mlx_vlm`):** 각 모델의 `config.json`을 분석해 비전 지원 모델에 `VLM` 배지를 표시하며, UI에서 모델별로 `Auto` / `mlx_lm` / `mlx_vlm`을 직접 선택할 수 있습니다. `gemma4_assistant` 등 `mlx_lm`이 지원하지 않는 MTP/DFlash/Eagle3 Drafter가 연결된 경우 자동으로 `mlx_vlm.server`로 안전하게 고정됩니다.
 - **Drafter 모델 매핑 (`mlx_vlm` 자동 감지):** UI 드롭다운에서 메인 LLM에 경량 Drafter 모델을 연결해 추론 속도를 높일 수 있습니다. `mlx_vlm.server`가 `config.json` 기반으로 `--draft-kind`(`mtp` / `dflash` / `eagle3`)와 드래프터 기본 블록 크기를 자동 감지합니다.
+- **Custom CLI 엔진 지원:** UI에서 외부 CLI 추론 엔진(`muse-inference` 프리셋 포함)을 등록·토글·삭제하고 `${PORT}` 기반으로 `config.yaml`에 연동할 수 있습니다. 메뉴바의 **모델 로드** 메뉴에서도 `(CLI)` 항목으로 바로 전환할 수 있습니다.
+- **메모리 보호 (`Auto` / `Manual`):** 전체 RAM 대비 모델+Drafter 크기 비율에 따라 `--prefill-step-size`, `--prompt-cache-size`(`mlx_lm`), `--kv-bits`를 자동 조정하며(`mlx_vlm` + Drafter 조합에서는 `--kv-bits` 제외), 설정 팝오버에서 수동으로 지정할 수 있습니다.
 - **실시간 메모리 및 압력 모니터링:** 통합 메모리(RAM) 사용량, 압축 메모리, Swap 용량 및 macOS 커널 메모리 압박도(`정상` / `주의` / `위험`)를 실시간으로 표시합니다.
 - **내장 스트리밍 요청 로깅 프록시 (`:18080`):** SSE 스트리밍(`stream: true`)을 실시간으로 중계하면서 `/v1/chat/completions`, `/v1/messages`(Anthropic), `/v1/responses`(OpenAI Responses)의 요청 본문과 응답(추론/thinking, tool calls, cached tokens 포함)을 요약해 실시간 로그 뷰어에서 확인할 수 있습니다.
 - **한/영 자동 UI 전환:** macOS 시스템 언어 설정에 따라 한국어와 영어를 자동으로 지원합니다.
@@ -41,8 +43,8 @@
 ```bash
 git clone https://github.com/SweetSpread/MLXPad.git
 cd MLXPad
-chmod +x build_app.sh
-./build_app.sh
+chmod +x scripts/build_app.sh
+./scripts/build_app.sh
 ```
 
 빌드 스크립트를 실행하면 앱 아이콘 생성, Release 바이너리 컴파일, `MLXPad.app` 번들 패키징 및 로컬 서명 후 `/Applications/MLXPad.app`에 자동으로 설치됩니다.
@@ -55,7 +57,8 @@ chmod +x build_app.sh
 2. **My Models** 섹션의 **폴더 변경...** 버튼을 눌러 MLX 모델 폴더들이 모여 있는 상위 디렉터리를 지정합니다. *(각 모델 폴더 내부에 `config.json`과 `.safetensors` 파일이 있어야 인식됩니다.)*
 3. **서버 시작**을 클릭합니다. (기본 `llama-swap` 엔드포인트: `http://127.0.0.1:8080/v1`)
 4. *(선택)* 각 LLM 모델 우측 드롭다운에서 함께 사용할 **Drafter** 모델을 지정하거나, 엔진 배지(`mlx_lm` / `mlx_vlm`)를 클릭해 모델별 백엔드를 선택할 수 있습니다. *(변경 후 **설정 반영 재시작** 클릭 시 적용)*
-5. 사용하는 OpenAI 또는 Anthropic 호환 클라이언트의 Base URL을 아래 중 하나로 연결합니다.
+5. *(선택)* **Custom CLI** 섹션에서 **+ muse-inference** 프리셋 또는 **+ 직접 추가**로 외부 CLI 서버를 등록할 수 있습니다. *(고정 포트 대신 `--port ${PORT}` 사용, 변경 후 **설정 반영 재시작** 클릭 시 적용)*
+6. 사용하는 OpenAI 또는 Anthropic 호환 클라이언트의 Base URL을 아래 중 하나로 연결합니다.
    - **직접 연결:** `http://127.0.0.1:8080/v1`
    - **요청/응답 로그 요약 확인용 프록시 연결:** `http://127.0.0.1:18080/v1`
 

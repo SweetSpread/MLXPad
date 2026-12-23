@@ -5,8 +5,11 @@ APP_NAME="MLXPad"
 BUILD_DIR=".build/release"
 APP_BUNDLE="${APP_NAME}.app"
 
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${REPO_ROOT}"
+
 echo "🎨 앱 아이콘 생성 중..."
-swift make_icon.swift
+swift scripts/make_icon.swift
 iconutil -c icns AppIcon.iconset -o AppIcon.icns
 rm -rf AppIcon.iconset
 
@@ -20,7 +23,7 @@ mkdir -p "${APP_BUNDLE}/Contents/Resources"
 
 cp "${BUILD_DIR}/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 cp "AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
-cp "Sources/request_logger_proxy.py" "${APP_BUNDLE}/Contents/Resources/"
+cp "Resources/request_logger_proxy.py" "${APP_BUNDLE}/Contents/Resources/"
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -38,9 +41,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.2.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 SweetSpread. All rights reserved.</string>
     <key>CFBundleDevelopmentRegion</key>

@@ -4,6 +4,32 @@
 
 **MLXPad**의 주요 변경 사항을 기록합니다.
 
+## [1.2.0] - 2026-12-23
+
+### 추가됨 (Added)
+- **Custom CLI 엔진 지원 (`Sources/MLXPad/MLXPadApp.swift`):**
+  - `config.yaml`에 외부 CLI 추론 엔진을 등록(`proxy: "http://127.0.0.1:${PORT}"`, 선택적 `ttl`)할 수 있도록 `CustomCLIModel` 및 `customModels` 설정을 추가했습니다.
+  - 대시보드에 **Custom CLI** 섹션(`+ muse-inference` 프리셋 파일 선택, `+ 직접 추가`, 활성 토글, `model_id`/`cmd` 편집, 로드/전환/삭제, `${PORT}` 누락 경고)을 추가했습니다.
+  - 메뉴바 **모델 로드** 메뉴에 활성 Custom CLI 모델을 `(CLI)` 접미사로 표시하며, 로컬 MLX 모델 없이 Custom CLI 모델만 있어도 서버를 시작할 수 있습니다.
+- **메모리 보호 제어 (`Sources/MLXPad/MLXPadApp.swift`):**
+  - 전체 RAM 대비 모델+Drafter(`.safetensors`) 크기 비율에 따라 `--prefill-step-size`, `--prompt-cache-size`(`mlx_lm` 전용), `--kv-bits`를 자동 조정(`>=55%`: `kv-bits 8` / cache `1` / prefill `512`, `>=35%`: cache `2` / prefill `512`, `<35%`: cache `4`)하거나 수동 지정할 수 있는 `Auto` / `Manual` 팝오버를 추가했습니다.
+  - `mlx_vlm`에서 Drafter와 함께 사용할 때는 `--kv-bits`를 자동으로 생략합니다(`mlx-vlm #2093` 회피).
+- **CI 릴리스 자동화 (`.github/workflows/bluesky-release.yml`):**
+  - GitHub Release 발행 시 Bluesky에 자동 포스팅하는 워크플로를 추가했습니다.
+
+### 변경됨 (Changed)
+- **프로젝트 디렉터리 구조 정리 (`Package.swift`, `scripts/build_app.sh`, `Sources/MLXPad/`, `Resources/`):**
+  - Swift 소스를 `Sources/MLXPad/`, 로깅 프록시를 `Resources/request_logger_proxy.py`, 빌드/아이콘 스크립트를 `scripts/`로 이동했습니다.
+  - `scripts/build_app.sh`가 어느 위치에서 실행해도 `REPO_ROOT` 기준으로 동작하도록 개선했습니다.
+  - `terminateSwapProcesses()` 정리 대상에 `muse_glimmer_batching_worker` 및 `muse[-_]inference` 프로세스를 추가했습니다.
+  - `.gitignore`에 `doc/`, `AGENTS.md`, `tmp/`를 추가했습니다.
+  - 릴리스 바이너리에 로컬 `#filePath`가 포함되지 않도록 수정했습니다.
+
+### 수정됨 (Fixed)
+- **Python 3.9 호환성 및 미등록 모델 경고 (`Resources/request_logger_proxy.py`, `Sources/MLXPad/MLXPadApp.swift`):**
+  - 요청 로깅 프록시의 Python 3.9 호환성을 확보했습니다.
+  - 등록되지 않은 모델 로드 시 경고 로그가 표시되도록 수정했습니다.
+
 ## [1.1.0] - 2026-12-19
 
 ### 추가됨 (Added)

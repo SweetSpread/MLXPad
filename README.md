@@ -11,6 +11,8 @@
 - **On-Demand Model Swapping & Idle TTL:** Automatically loads the requested model via `llama-swap` and unloads it after a configurable idle timeout (`TTL`) to free unified memory.
 - **Per-Model Backend Selection & VLM Detection (`mlx_lm` / `mlx_vlm`):** Inspects each model's `config.json` to display a `VLM` badge for vision-capable models and lets you choose `Auto`, `mlx_lm`, or `mlx_vlm` per model directly in the UI. Models paired with `mlx_vlm`-only drafters (such as `gemma4_assistant`, MTP, DFlash, or Eagle3) are automatically locked to `mlx_vlm.server` to prevent incompatible launches.
 - **Drafter Model Pairing (`mlx_vlm` Auto-Detection):** Map lightweight drafter models to main LLMs directly from the UI to accelerate speculative decoding. `mlx_vlm.server` automatically detects `--draft-kind` (`mtp` / `dflash` / `eagle3`) and each drafter's default block size from `config.json`.
+- **Custom CLI Engine Support:** Register external CLI inference engines (including a built-in `muse-inference` preset) directly in the UI with `${PORT}` placeholder binding, per-entry enable toggles, `config.yaml` registration, and menu bar loading (`(CLI)`).
+- **Adaptive Memory Protection (`Auto` / `Manual`):** Automatically scales `--prefill-step-size`, `--prompt-cache-size` (`mlx_lm`), and `--kv-bits` based on model + drafter size relative to total RAM (skipping `--kv-bits` on `mlx_vlm` when paired with a drafter), with manual overrides in the UI popover.
 - **Real-Time Memory & Pressure Monitor:** Live tracking of RAM usage, compressed memory, Swap, and macOS kernel memory pressure (`Normal` / `Warning` / `Critical`).
 - **Built-In Streaming Request Logging Proxy (`:18080`):** Real-time chunked SSE passthrough (`stream: true`) with formatted head/tail previews for `/v1/chat/completions`, `/v1/messages` (Anthropic), and `/v1/responses` (OpenAI Responses), including reasoning/thinking blocks, tool calls, and cached token usage.
 - **Native Bilingual UI:** Automatically adapts to macOS system language (`English` / `한국어`).
@@ -38,8 +40,8 @@
 ```bash
 git clone https://github.com/SweetSpread/MLXPad.git
 cd MLXPad
-chmod +x build_app.sh
-./build_app.sh
+chmod +x scripts/build_app.sh
+./scripts/build_app.sh
 ```
 
 The build script generates the app icon, compiles the Swift release binary, bundles `MLXPad.app`, signs it locally (ad-hoc), and installs it into `/Applications/MLXPad.app`.
@@ -52,7 +54,8 @@ The build script generates the app icon, compiles the Swift release binary, bund
 2. Click **Change Folder...** in the **My Models** section and select the root directory containing your MLX model folders (each model folder must contain `config.json` and `.safetensors` weights).
 3. Click **Start Server** (default `llama-swap` endpoint: `http://127.0.0.1:8080/v1`).
 4. *(Optional)* Pair a **Drafter** model using the dropdown next to any LLM row, or click the engine badge (`mlx_lm` / `mlx_vlm`) to switch the backend per model (click **Restart** to apply changes).
-5. Point your OpenAI- or Anthropic-compatible client to:
+5. *(Optional)* Register external CLI servers under **Custom CLI** using the **+ muse-inference** preset or **+ Add Custom** (use `--port ${PORT}` instead of a fixed port, then click **Restart**).
+6. Point your OpenAI- or Anthropic-compatible client to:
    - **Direct endpoint:** `http://127.0.0.1:8080/v1`
    - **With request/response payload logging:** `http://127.0.0.1:18080/v1`
 

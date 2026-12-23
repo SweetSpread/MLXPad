@@ -131,6 +131,13 @@ enum AppLanguage: String, Codable, CaseIterable {
     }
 }
 
+struct CustomCLIModel: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var cmd: String
+    var isEnabled: Bool = true
+}
+
 struct AppConfig: Codable {
     var modelsDirectory: String
     var port: Int
@@ -149,6 +156,7 @@ struct AppConfig: Codable {
     var kvBits: Int?
     var promptCacheSize: Int?
     var prefillStepSize: Int?
+    var customModels: [CustomCLIModel]? = nil
 
     var effectiveTTLMinutes: Int {
         ttlMinutes ?? 15
@@ -251,10 +259,11 @@ nonisolated func terminateSwapProcesses(on port: Int, proxyPort: Int = 18080) {
     let script = """
     pkill -f "llama-swap.*mlxpad/config.yaml" 2>/dev/null || true
     pkill -f "request_logger_proxy.py" 2>/dev/null || true
+    pkill -f "muse_glimmer_batching_worker" 2>/dev/null || true
     for target_port in \(port) \(proxyPort); do
         for pid in $(lsof -ti :$target_port 2>/dev/null); do
             cmd=$(ps -p "$pid" -o args= 2>/dev/null)
-            if echo "$cmd" | grep -Eq "llama-swap|mlx_lm|mlx_vlm|request_logger_proxy"; then
+            if echo "$cmd" | grep -Eq "llama-swap|mlx_lm|mlx_vlm|request_logger_proxy|muse[-_]inference"; then
                 kill -9 "$pid" 2>/dev/null || true
             fi
         done
@@ -472,7 +481,7 @@ final class MLXServerStore: ObservableObject {
         }
 
         let cwdScriptURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("Sources/request_logger_proxy.py")
+            .appendingPathComponent("Resources/request_logger_proxy.py")
         if FileManager.default.fileExists(atPath: cwdScriptURL.path) {
             return cwdScriptURL.path
         }
@@ -543,6 +552,61 @@ final class MLXServerStore: ObservableObject {
 
     var drafterModels: [String] {
         availableModels.filter { role(for: $0) == .drafter }
+    }
+
+    var activeCustomModels: [CustomCLIModel] {
+        var seen = Set(llmModels)
+        var result: [CustomCLIModel] = []
+        for entry in (config.customModels ?? []) {
+            let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cmd = entry.cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard entry.isEnabled, !name.isEmpty, !cmd.isEmpty, !seen.contains(name) else { continue }
+            seen.insert(name)
+            result.append(entry)
+        }
+        return result
+    }
+
+    func addMuseInferencePreset() {
+        let panel = NSOpenPanel()
+        panel.title = t("muse-inference 실행 파일 선택", "Select muse-inference binary")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+
+        if panel.runModal() == .OK, let selected = panel.url {
+            let escapedPath = selected.path.contains(" ") ? "\"\(selected.path)\"" : selected.path
+            let cmd = "\(escapedPath) serve --host 127.0.0.1 --port ${PORT} --context 65536 --concurrency 2"
+            var list = config.customModels ?? []
+            list.append(CustomCLIModel(name: "glimmer_1_5", cmd: cmd, isEnabled: true))
+            config.customModels = list
+            saveConfig()
+        }
+    }
+
+    func addEmptyCustomModel() {
+        var list = config.customModels ?? []
+        list.append(CustomCLIModel(name: "custom_model", cmd: "", isEnabled: true))
+        config.customModels = list
+        saveConfig()
+    }
+
+    func updateCustomModel(id: UUID, name: String? = nil, cmd: String? = nil, isEnabled: Bool? = nil) {
+        guard var list = config.customModels,
+              let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        if let name { list[idx].name = name }
+        if let cmd { list[idx].cmd = cmd }
+        if let isEnabled { list[idx].isEnabled = isEnabled }
+        config.customModels = list
+        saveConfig()
+    }
+
+    func removeCustomModel(id: UUID) {
+        guard var list = config.customModels else { return }
+        list.removeAll { $0.id == id }
+        config.customModels = list.isEmpty ? nil : list
+        saveConfig()
     }
 
     func role(for model: String) -> ModelRole {
@@ -858,11 +922,33 @@ final class MLXServerStore: ObservableObject {
             lines.append("")
         }
 
+        let customEntries = activeCustomModels
+        for entry in customEntries {
+            let safeName = entry.name
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let cleanCmd = entry.cmd
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            lines.append("  \"\(safeName)\":")
+            lines.append("    proxy: \"http://127.0.0.1:${PORT}\"")
+            if ttlSeconds > 0 {
+                lines.append("    ttl: \(ttlSeconds)")
+            }
+            lines.append("    cmd: >")
+            lines.append("      \(cleanCmd)")
+            lines.append("")
+        }
+
         let yamlContent = lines.joined(separator: "\n")
         try yamlContent.write(to: yamlConfigURL, atomically: true, encoding: .utf8)
-        self.registeredModels = Set(llmModels)
+        let customNames = customEntries.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+        self.registeredModels = Set(llmModels + customNames)
+        let totalCount = llmModels.count + customNames.count
         let memModeLabel = config.effectiveMemoryProtectionMode == .auto ? "Auto" : "Manual"
-        appendLog("📄 [MLXPad] config.yaml 생성 완료 (\(llmModels.count)개 모델, TTL: \(config.effectiveTTLMinutes)분, 메모리 보호: \(memModeLabel))\n")
+        appendLog("📄 [MLXPad] config.yaml 생성 완료 (\(totalCount)개 모델, TTL: \(config.effectiveTTLMinutes)분, 메모리 보호: \(memModeLabel))\n")
     }
 
     // MARK: - Daemon Control
@@ -879,8 +965,8 @@ final class MLXServerStore: ObservableObject {
         }
 
         scanModels()
-        guard !llmModels.isEmpty else {
-            appendLog("❌ [MLXPad] 등록할 LLM 모델이 없습니다. 모델 폴더를 확인하세요.\n")
+        guard !llmModels.isEmpty || !activeCustomModels.isEmpty else {
+            appendLog("❌ [MLXPad] 등록할 LLM 모델이 없습니다. 모델 폴더나 Custom CLI 설정을 확인하세요.\n")
             return
         }
 
@@ -1489,6 +1575,102 @@ struct DashboardView: View {
                 .padding(6)
             }
 
+            // 2.5 Custom CLI 모델 섹션
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "terminal")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text("Custom CLI")
+                            .font(.subheadline.weight(.semibold))
+                        Text("(\(store.activeCustomModels.count))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("+ muse-inference") {
+                            store.addMuseInferencePreset()
+                        }
+                        .font(.caption)
+                        Button(store.t("+ 직접 추가", "+ Add Custom")) {
+                            store.addEmptyCustomModel()
+                        }
+                        .font(.caption)
+                    }
+
+                    if let customs = store.config.customModels, !customs.isEmpty {
+                        ForEach(customs) { entry in
+                            let cleanName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let cleanCmd = entry.cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let isCurrent = (store.activeModel == cleanName && store.status == .running)
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(
+                                    get: { entry.isEnabled },
+                                    set: { store.updateCustomModel(id: entry.id, isEnabled: $0) }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .labelsHidden()
+
+                                TextField("model_id", text: Binding(
+                                    get: { entry.name },
+                                    set: { store.updateCustomModel(id: entry.id, name: $0) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.caption, design: .monospaced))
+                                .frame(width: 130)
+
+                                TextField("cmd (--port ${PORT})", text: Binding(
+                                    get: { entry.cmd },
+                                    set: { store.updateCustomModel(id: entry.id, cmd: $0) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.caption, design: .monospaced))
+
+                                if isCurrent {
+                                    Text(store.t("로드됨", "Loaded"))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                        .frame(width: 56)
+                                } else {
+                                    Button(store.activeModel == nil ? store.t("로드", "Load") : store.t("전환", "Swap")) {
+                                        store.loadModel(cleanName)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(!entry.isEnabled || cleanName.isEmpty || cleanCmd.isEmpty || store.status == .starting || store.status == .stopping || store.isSwappingModel)
+                                    .frame(width: 56)
+                                }
+
+                                Button(role: .destructive) {
+                                    store.removeCustomModel(id: entry.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .help(store.t("삭제", "Remove"))
+                            }
+                        }
+                        if customs.contains(where: { $0.isEnabled && !$0.cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.cmd.contains("${PORT}") }) {
+                            Text(store.t(
+                                "⚠️ 명령어에 ${PORT}가 없습니다. 고정 포트(예: 8080) 대신 --port ${PORT}를 사용하세요.",
+                                "⚠️ Missing ${PORT} in command. Use --port ${PORT} instead of a fixed port."
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        }
+                        Text(store.t("추가·수정·토글 후 '설정 반영 재시작'을 누르면 config.yaml에 반영됩니다.", "Click 'Restart' to apply changes to config.yaml."))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(store.t("외부 CLI 엔진(예: muse-inference)을 등록할 수 있습니다.", "Register external CLI engines (e.g., muse-inference)."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(6)
+            }
+
             // 3. 실시간 서버 로그 뷰어
             GroupBox {
                 VStack(spacing: 6) {
@@ -1901,7 +2083,8 @@ struct MenuBarContentView: View {
         }
 
         Menu(store.t("모델 로드", "Load Model")) {
-            if store.llmModels.isEmpty {
+            let customList = store.activeCustomModels
+            if store.llmModels.isEmpty && customList.isEmpty {
                 Text(store.t("LLM 모델 없음", "No LLM Models Found"))
             } else {
                 ForEach(store.llmModels, id: \.self) { model in
@@ -1909,6 +2092,24 @@ struct MenuBarContentView: View {
                     let drafter = store.config.drafterMap[model]
                     let suffix = drafter != nil ? store.t(" (+ Drafter)", " (+ Drafter)") : ""
                     let title = "\(model)\(suffix)"
+
+                    Button {
+                        store.loadModel(model)
+                    } label: {
+                        if isRunning {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+                if !store.llmModels.isEmpty && !customList.isEmpty {
+                    Divider()
+                }
+                ForEach(customList) { entry in
+                    let model = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isRunning = (store.activeModel == model && store.status == .running)
+                    let title = "\(model) (CLI)"
 
                     Button {
                         store.loadModel(model)

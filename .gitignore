@@ -20,3 +20,10 @@ AppIcon.iconset/
 audit_bundle.txt
 .venv/
 __pycache__/
+
+# documents
+doc/
+AGENTS.md
+
+# Temp
+tmp/

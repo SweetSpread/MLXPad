@@ -4,6 +4,32 @@
 
 All notable changes to **MLXPad** will be documented in this file.
 
+## [1.2.0] - 2026-12-23
+
+### Added
+- **Custom CLI Engine Support (`Sources/MLXPad/MLXPadApp.swift`):**
+  - Added `CustomCLIModel` and `customModels` configuration to register external CLI inference engines directly in `config.yaml` (using `proxy: "http://127.0.0.1:${PORT}"` and optional `ttl`).
+  - Added a **Custom CLI** section in the dashboard with a `+ muse-inference` preset (file picker), `+ Add Custom`, per-entry enable toggle, `model_id`/`cmd` editors, Load/Swap/Remove actions, and a warning when `${PORT}` is missing.
+  - Listed active Custom CLI models with a `(CLI)` suffix in the menu bar **Load Model** menu, and allowed starting the server even when only Custom CLI models are configured.
+- **Memory Protection Controls (`Sources/MLXPad/MLXPadApp.swift`):**
+  - Added `Auto` / `Manual` memory protection popover configuring `--prefill-step-size`, `--prompt-cache-size` (`mlx_lm` only), and `--kv-bits` based on model + drafter `.safetensors` size relative to total RAM (`>=55%`: `kv-bits 8` / cache `1` / prefill `512`; `>=35%`: cache `2` / prefill `512`; `<35%`: cache `4`).
+  - Automatically omits `--kv-bits` for `mlx_vlm` when paired with a drafter (workaround for `mlx-vlm #2093`).
+- **CI Release Automation (`.github/workflows/bluesky-release.yml`):**
+  - Added a GitHub Actions workflow to auto-post to Bluesky when a GitHub Release is published.
+
+### Changed
+- **Project Directory Layout (`Package.swift`, `scripts/build_app.sh`, `Sources/MLXPad/`, `Resources/`):**
+  - Moved Swift sources into `Sources/MLXPad/`, the logging proxy into `Resources/request_logger_proxy.py`, and build/icon scripts into `scripts/`.
+  - Updated `scripts/build_app.sh` to resolve `REPO_ROOT` automatically so builds work from any directory.
+  - Updated process cleanup in `terminateSwapProcesses()` to also stop `muse_glimmer_batching_worker` and `muse[-_]inference` processes.
+  - Ignored local docs/temp directories (`doc/`, `AGENTS.md`, `tmp/`) in `.gitignore`.
+  - Avoided embedding local `#filePath` strings in release binaries.
+
+### Fixed
+- **Python 3.9 Compatibility & Unregistered Model Warning (`Resources/request_logger_proxy.py`, `Sources/MLXPad/MLXPadApp.swift`):**
+  - Ensured Python 3.9 compatibility in the request logging proxy.
+  - Added a warning when attempting to load a model that is not registered in `config.yaml`.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added
