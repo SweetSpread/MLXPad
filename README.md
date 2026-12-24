@@ -15,6 +15,7 @@
 - **Adaptive Memory Protection (`Auto` / `Manual`):** Automatically scales `--prefill-step-size`, `--prompt-cache-size` (`mlx_lm`), and `--kv-bits` based on model + drafter size relative to total RAM (skipping `--kv-bits` on `mlx_vlm` when paired with a drafter), with manual overrides in the UI popover.
 - **Real-Time Memory & Pressure Monitor:** Live tracking of RAM usage, compressed memory, Swap, and macOS kernel memory pressure (`Normal` / `Warning` / `Critical`).
 - **Built-In Streaming Request Logging Proxy (`:18080`):** Real-time chunked SSE passthrough (`stream: true`) with formatted head/tail previews for `/v1/chat/completions`, `/v1/messages` (Anthropic), and `/v1/responses` (OpenAI Responses), including reasoning/thinking blocks, tool calls, and cached token usage.
+- **Token Usage & Decode Speed Monitor (`:18080`):** Displays last-request token usage (`In` / `Out`, cached tokens), streaming decode speed (`~tok/s` measured after first token), and cumulative session totals with a per-model breakdown popover, TTFT display, reset control, and menu bar summary for requests routed through the `:18080` proxy.
 - **Native Bilingual UI:** Automatically adapts to macOS system language (`English` / `한국어`).
 
 ---
@@ -57,7 +58,7 @@ The build script generates the app icon, compiles the Swift release binary, bund
 5. *(Optional)* Register external CLI servers under **Custom CLI** using the **+ muse-inference** preset or **+ Add Custom** (use `--port ${PORT}` instead of a fixed port, then click **Restart**).
 6. Point your OpenAI- or Anthropic-compatible client to:
    - **Direct endpoint:** `http://127.0.0.1:8080/v1`
-   - **With request/response payload logging:** `http://127.0.0.1:18080/v1`
+   - **With request/response payload logging & token usage tracking:** `http://127.0.0.1:18080/v1`
 
 ### Advanced Configuration (`config.json`)
 

@@ -375,6 +375,76 @@ struct SystemMemoryInfo: Equatable {
     }
 }
 
+// MARK: - Token Usage Telemetry
+
+struct TokenUsageMetrics: Decodable, Equatable {
+    let endpoint: String
+    let model: String?
+    let status: Int
+    let stream: Bool
+    let prompt: Int?
+    let completion: Int?
+    let total: Int?
+    let cached: Int?
+    let ttft_ms: Double?
+    let decode_ms: Double?
+    let total_ms: Double
+    let aborted: Bool?
+
+    var hasUsage: Bool {
+        prompt != nil || completion != nil || total != nil
+    }
+
+    var effectiveTotal: Int {
+        total ?? ((prompt ?? 0) + (completion ?? 0))
+    }
+
+    var tokensPerSecond: Double? {
+        guard stream,
+              !(aborted ?? false),
+              let completion, completion >= 2,
+              let decodeMs = decode_ms, decodeMs >= 100
+        else { return nil }
+        return Double(completion) / (decodeMs / 1000.0)
+    }
+
+    var displayDurationSeconds: Double {
+        max(0, total_ms / 1000.0)
+    }
+}
+
+struct TokenUsageSummary: Equatable {
+    var totalPrompt: Int = 0
+    var totalCompletion: Int = 0
+    var totalCached: Int = 0
+    var totalTokens: Int = 0
+    var requestCount: Int = 0
+
+    mutating func add(_ metrics: TokenUsageMetrics) {
+        totalPrompt += metrics.prompt ?? 0
+        totalCompletion += metrics.completion ?? 0
+        totalCached += metrics.cached ?? 0
+        totalTokens += metrics.effectiveTotal
+        requestCount += 1
+    }
+}
+
+func formatTokenCount(_ count: Int) -> String {
+    if count < 1_000 {
+        return "\(count)"
+    } else if count < 1_000_000 {
+        let val = Double(count) / 1_000.0
+        let formatted = String(format: "%.1f", val)
+        let clean = formatted.hasSuffix(".0") ? String(formatted.dropLast(2)) : formatted
+        return "\(clean)k"
+    } else {
+        let val = Double(count) / 1_000_000.0
+        let formatted = String(format: "%.2f", val)
+        let clean = formatted.hasSuffix(".00") ? String(formatted.dropLast(3)) : formatted
+        return "\(clean)M"
+    }
+}
+
 // MARK: - Server & State Manager
 
 @MainActor
@@ -392,8 +462,12 @@ final class MLXServerStore: ObservableObject {
     @Published var isModelsExpanded: Bool = true
     @Published var isLogsExpanded: Bool = true
     @Published var showMemorySettings: Bool = false
+    @Published var showTokenDetails: Bool = false
     @Published var isSwappingModel: Bool = false
     @Published var memoryInfo: SystemMemoryInfo = .current()
+    @Published var lastTokenMetrics: TokenUsageMetrics? = nil
+    @Published var sessionTokenSummary: TokenUsageSummary = TokenUsageSummary()
+    @Published var modelTokenSummaries: [String: TokenUsageSummary] = [:]
 
 
     private var process: Process?
@@ -403,8 +477,10 @@ final class MLXServerStore: ObservableObject {
     private var registeredModels: Set<String> = []
 
     private let proxyPort: Int = 18080
+    private let metricsPrefix: String = "[MLXPad-METRICS] "
     private var proxyProcess: Process?
     private var proxyPipe: Pipe?
+    private var proxyStdoutBuffer: String = ""
 
     private let configURL: URL
     private let yamlConfigURL: URL
@@ -523,20 +599,24 @@ final class MLXServerStore: ObservableObject {
             guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
             let target = self
             Task { @MainActor in
-                target?.appendLog(str)
+                target?.handleProxyOutput(str)
             }
         }
 
         proc.terminationHandler = { [weak self] _ in
             let target = self
             Task { @MainActor in
-                target?.proxyPipe?.fileHandleForReading.readabilityHandler = nil
-                target?.proxyProcess = nil
-                target?.proxyPipe = nil
+                if let strongSelf = target {
+                    strongSelf.flushProxyStdoutBuffer()
+                    strongSelf.proxyPipe?.fileHandleForReading.readabilityHandler = nil
+                    strongSelf.proxyProcess = nil
+                    strongSelf.proxyPipe = nil
+                }
             }
         }
 
         do {
+            self.proxyStdoutBuffer = ""
             try proc.run()
             self.proxyProcess = proc
             self.proxyPipe = pipe
@@ -1212,6 +1292,71 @@ final class MLXServerStore: ObservableObject {
         logs = ""
     }
 
+    func resetTokenUsage() {
+        lastTokenMetrics = nil
+        sessionTokenSummary = TokenUsageSummary()
+        modelTokenSummaries = [:]
+    }
+
+    private func handleProxyOutput(_ chunk: String) {
+        proxyStdoutBuffer += chunk
+        var logLines: [String] = []
+
+        while let newlineRange = proxyStdoutBuffer.range(of: "\n") {
+            let line = String(proxyStdoutBuffer[..<newlineRange.lowerBound])
+            proxyStdoutBuffer.removeSubrange(..<newlineRange.upperBound)
+
+            if line.hasPrefix(metricsPrefix) {
+                let jsonString = String(line.dropFirst(metricsPrefix.count))
+                parseAndRecordTokenMetrics(jsonString)
+            } else {
+                logLines.append(line + "\n")
+            }
+        }
+
+        if !proxyStdoutBuffer.isEmpty && !metricsPrefix.hasPrefix(proxyStdoutBuffer) && !proxyStdoutBuffer.hasPrefix(metricsPrefix) {
+            logLines.append(proxyStdoutBuffer)
+            proxyStdoutBuffer = ""
+        }
+
+        if !logLines.isEmpty {
+            appendLog(logLines.joined())
+        }
+    }
+
+    private func flushProxyStdoutBuffer() {
+        guard !proxyStdoutBuffer.isEmpty else { return }
+        let remainder = proxyStdoutBuffer
+        proxyStdoutBuffer = ""
+        if remainder.hasPrefix(metricsPrefix) {
+            let jsonString = String(remainder.dropFirst(metricsPrefix.count))
+            parseAndRecordTokenMetrics(jsonString)
+        } else {
+            appendLog(remainder)
+        }
+    }
+
+    private func parseAndRecordTokenMetrics(_ jsonString: String) {
+        guard let data = jsonString.data(using: .utf8),
+              let metrics = try? JSONDecoder().decode(TokenUsageMetrics.self, from: data)
+        else { return }
+
+        let isSuccess = (200..<300).contains(metrics.status)
+        if !isSuccess && !metrics.hasUsage {
+            return
+        }
+
+        lastTokenMetrics = metrics
+
+        if isSuccess && metrics.hasUsage && !(metrics.aborted ?? false) {
+            sessionTokenSummary.add(metrics)
+            let modelKey = (metrics.model?.isEmpty == false ? metrics.model! : (activeModel ?? "unknown"))
+            var summary = modelTokenSummaries[modelKey] ?? TokenUsageSummary()
+            summary.add(metrics)
+            modelTokenSummaries[modelKey] = summary
+        }
+    }
+
     private func appendLog(_ text: String) {
         let filtered = text
             .split(separator: "\n", omittingEmptySubsequences: false)
@@ -1421,6 +1566,94 @@ struct DashboardView: View {
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                         }
+
+                        // 2.5행: 토큰 사용량 (프록시 :18080 경유 기준)
+                        HStack(spacing: 6) {
+                            Image(systemName: "chart.bar.xaxis")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+
+                            if let last = store.lastTokenMetrics {
+                                Text(store.t("마지막:", "Last:"))
+                                    .foregroundStyle(.secondary)
+
+                                if last.hasUsage {
+                                    let inText = last.prompt.map(formatTokenCount) ?? "-"
+                                    let outText = last.completion.map(formatTokenCount) ?? "-"
+                                    Text("In \(inText)")
+                                        .monospacedDigit()
+                                    if let cached = last.cached, cached > 0 {
+                                        Text("(cache \(formatTokenCount(cached)))")
+                                            .foregroundStyle(.teal)
+                                            .monospacedDigit()
+                                    }
+                                    Text("/ Out \(outText)")
+                                        .monospacedDigit()
+                                } else {
+                                    Text("In - / Out -")
+                                        .foregroundStyle(.secondary)
+                                        .help(store.t(
+                                            "응답에 usage 정보가 포함되지 않았습니다. OpenAI 스트리밍은 stream_options.include_usage=true가 필요할 수 있습니다.",
+                                            "No usage field in response. OpenAI streaming may require stream_options.include_usage=true."
+                                        ))
+                                }
+
+                                if let tps = last.tokensPerSecond {
+                                    Text(String(format: "· ~%.0f tok/s", tps))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                        .help(store.t(
+                                            "스트리밍 디코드 속도 (첫 토큰 이후 경과 시간 기준)",
+                                            "Streaming decode speed (measured after first token)"
+                                        ))
+                                } else if last.aborted == true {
+                                    Text(store.t("· 중단됨", "· aborted"))
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text(String(format: "· %.1fs", last.displayDurationSeconds))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+
+                                Text("·")
+                                    .foregroundStyle(.tertiary)
+
+                                Button {
+                                    store.showTokenDetails.toggle()
+                                } label: {
+                                    Text(store.t(
+                                        "세션: \(formatTokenCount(store.sessionTokenSummary.totalTokens))",
+                                        "Session: \(formatTokenCount(store.sessionTokenSummary.totalTokens))"
+                                    ))
+                                    .monospacedDigit()
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.primary)
+                                .popover(isPresented: $store.showTokenDetails, arrowEdge: .bottom) {
+                                    tokenDetailsPopover
+                                }
+                                .help(store.t("클릭하여 모델별 세션 토큰 상세 보기", "Click for session & per-model token details"))
+
+                                Button {
+                                    store.resetTokenUsage()
+                                } label: {
+                                    Image(systemName: "arrow.counterclockwise")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .help(store.t("세션 토큰 누적 초기화", "Reset session token usage"))
+                            } else {
+                                Text(store.t("토큰: :18080 대기 중", "Tokens: Waiting for :18080"))
+                                    .foregroundStyle(.secondary)
+                                    .help(store.t(
+                                        "토큰 사용량과 속도는 로깅 프록시(http://127.0.0.1:18080/v1) 경유 요청만 집계됩니다.",
+                                        "Token usage & speed are tracked only for requests routed via the proxy (http://127.0.0.1:18080/v1)."
+                                    ))
+                            }
+                        }
+                        .font(.caption)
+                        .lineLimit(1)
 
                         // 3행: Drafter 옵션 행 (설정된 경우에만 표시)
                         if let drafter = store.activeDrafter, !drafter.isEmpty {
@@ -1756,6 +1989,111 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
+    private var tokenDetailsPopover: some View {
+        let session = store.sessionTokenSummary
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(store.t("세션 토큰 사용량", "Session Token Usage"))
+                    .font(.headline)
+                Spacer()
+                Button(store.t("초기화", "Reset")) {
+                    store.resetTokenUsage()
+                }
+                .controlSize(.small)
+            }
+
+            if let last = store.lastTokenMetrics {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.t("마지막 요청", "Last Request"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        if let model = last.model, !model.isEmpty {
+                            Text(model)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if let ttft = last.ttft_ms {
+                            Text(String(format: "TTFT %.2fs", ttft / 1000.0))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Text(String(format: "%.2fs", last.displayDurationSeconds))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    .font(.caption2)
+                }
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                GridRow {
+                    Text(store.t("총합", "Total"))
+                        .foregroundStyle(.secondary)
+                    Text("\(formatTokenCount(session.totalTokens)) (\(session.totalTokens.formatted()))")
+                        .monospacedDigit()
+                        .fontWeight(.semibold)
+                }
+                GridRow {
+                    Text(store.t("입력 (In)", "Prompt (In)"))
+                        .foregroundStyle(.secondary)
+                    Text(session.totalPrompt.formatted())
+                        .monospacedDigit()
+                }
+                GridRow {
+                    Text(store.t("출력 (Out)", "Completion (Out)"))
+                        .foregroundStyle(.secondary)
+                    Text(session.totalCompletion.formatted())
+                        .monospacedDigit()
+                }
+                if session.totalCached > 0 {
+                    GridRow {
+                        Text(store.t("캐시 히트", "Cached"))
+                            .foregroundStyle(.teal)
+                        Text(session.totalCached.formatted())
+                            .foregroundStyle(.teal)
+                            .monospacedDigit()
+                    }
+                }
+                GridRow {
+                    Text(store.t("집계 요청", "Requests"))
+                        .foregroundStyle(.secondary)
+                    Text("\(session.requestCount)")
+                        .monospacedDigit()
+                }
+            }
+            .font(.caption)
+
+            if !store.modelTokenSummaries.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(store.t("모델별 누적", "By Model"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(store.modelTokenSummaries.sorted(by: { $0.value.totalTokens > $1.value.totalTokens }), id: \.key) { model, summary in
+                        HStack {
+                            Text(model)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Text("In \(formatTokenCount(summary.totalPrompt)) / Out \(formatTokenCount(summary.totalCompletion))")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.caption2)
+                    }
+                }
+            }
+
+            Text(store.t(":18080 프록시 경유 요청만 집계됩니다.", "Tracks requests routed through the :18080 proxy only."))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 310)
+    }
+
+    @ViewBuilder
     private var memorySettingsPopover: some View {
         let mode = store.config.effectiveMemoryProtectionMode
         VStack(alignment: .leading, spacing: 10) {
@@ -2067,6 +2405,18 @@ struct MenuBarContentView: View {
             }
             if let drafter = store.activeDrafter {
                 Text("Drafter: \(drafter)")
+            }
+        }
+
+        if store.sessionTokenSummary.requestCount > 0 {
+            let totalStr = formatTokenCount(store.sessionTokenSummary.totalTokens)
+            if let tps = store.lastTokenMetrics?.tokensPerSecond {
+                Text(store.t(
+                    "토큰: \(totalStr) (최근 ~\(Int(tps.rounded())) tok/s)",
+                    "Tokens: \(totalStr) (last ~\(Int(tps.rounded())) tok/s)"
+                ))
+            } else {
+                Text(store.t("토큰: \(totalStr)", "Tokens: \(totalStr)"))
             }
         }
 

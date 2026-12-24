@@ -4,6 +4,18 @@
 
 **MLXPad**의 주요 변경 사항을 기록합니다.
 
+## [Unreleased]
+
+### 추가됨 (Added)
+- **토큰 사용량 및 생성 속도 모니터링 (`Resources/request_logger_proxy.py`, `Sources/MLXPad/MLXPadApp.swift`):**
+  - `:18080` 프록시에서 `/v1/chat/completions`, `/v1/messages`, `/v1/responses`(스트리밍·비스트리밍 모두 지원) 응답 완료 시 구조화된 `[MLXPad-METRICS]` 이벤트(입력/출력/캐시 토큰, 모델명, TTFT, 첫 토큰 이후 디코드 시간)를 출력하도록 추가했습니다.
+  - 대시보드에 마지막 요청 토큰(`In` / `Out`, 캐시 히트 포함), 스트리밍 디코드 속도(`~tok/s`) 또는 응답 시간(`s`), 세션 누적량, 초기화 버튼 및 클릭 가능한 세션·모델별 상세 팝오버를 표시하는 1줄 상태 바를 추가했습니다.
+  - 집계된 요청이 있을 때 메뉴바 메뉴에도 한 줄 토큰 요약을 표시합니다.
+
+### 변경됨 (Changed)
+- **프록시 연결 종료 로그 간소화 (`Resources/request_logger_proxy.py`):**
+  - keep-alive 대기 중 클라이언트 연결 종료나 스트리밍/응답 전송 중단으로 발생하는 `ConnectionResetError` / `BrokenPipeError`의 긴 파이썬 트레이스백 대신 명확한 한 줄 `⚠️ [PROXY]` 경고로 출력하고, 끊어진 소켓에 대한 비스트리밍 응답 쓰기를 안전하게 보호했습니다.
+
 ## [1.2.0] - 2026-12-23
 
 ### 추가됨 (Added)

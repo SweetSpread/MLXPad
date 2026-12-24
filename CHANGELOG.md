@@ -4,6 +4,18 @@
 
 All notable changes to **MLXPad** will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Token Usage & Decode Speed Monitor (`Resources/request_logger_proxy.py`, `Sources/MLXPad/MLXPadApp.swift`):**
+  - Emitted structured `[MLXPad-METRICS]` events from the `:18080` proxy for `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` (both streaming and non-streaming), including prompt/completion/cached token counts, model name, TTFT, and post-first-token decode duration.
+  - Added a compact telemetry row in the dashboard showing last-request tokens (`In` / `Out`, cached tokens), streaming decode speed (`~tok/s`) or duration (`s`), cumulative session total, reset button, and a clickable session/per-model breakdown popover.
+  - Added a one-line token usage summary in the menu bar popover once requests are recorded.
+
+### Changed
+- **Concise Proxy Disconnect Warnings (`Resources/request_logger_proxy.py`):**
+  - Replaced noisy multi-line Python tracebacks on `ConnectionResetError` / `BrokenPipeError` (e.g., idle keep-alive client disconnects or aborted streams/responses) with clear single-line `⚠️ [PROXY]` warnings and guarded non-streaming response writes against dead sockets.
+
 ## [1.2.0] - 2026-12-23
 
 ### Added

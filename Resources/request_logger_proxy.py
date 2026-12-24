@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOP_BY_HOP_HEADERS = {
@@ -25,6 +26,107 @@ LOGGED_ENDPOINT_PREFIXES = (
 )
 
 MAX_STREAM_LOG_CHARS = 64_000
+METRICS_PREFIX = "[MLXPad-METRICS] "
+
+
+def _to_int(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _merge_usage(dst: dict, src: dict):
+    if not isinstance(src, dict):
+        return
+    for key, val in src.items():
+        if val is None:
+            continue
+        if isinstance(val, dict) and isinstance(dst.get(key), dict):
+            _merge_usage(dst[key], val)
+        elif isinstance(val, dict):
+            dst[key] = {k: v for k, v in val.items() if v is not None}
+        else:
+            dst[key] = val
+
+
+def extract_request_model(raw_body: bytes) -> str | None:
+    if not raw_body:
+        return None
+    try:
+        data = json.loads(raw_body.decode("utf-8", errors="replace"))
+        if isinstance(data, dict) and isinstance(data.get("model"), str):
+            name = data["model"].strip()
+            return name or None
+    except Exception:
+        pass
+    return None
+
+
+def extract_usage_counts(usage: dict | None) -> dict[str, int | None]:
+    if not isinstance(usage, dict) or not usage:
+        return {"prompt": None, "completion": None, "total": None, "cached": None}
+
+    prompt = None
+    completion = None
+    total = _to_int(usage.get("total_tokens"))
+    cached = None
+
+    if "prompt_tokens" in usage or "completion_tokens" in usage:
+        prompt = _to_int(usage.get("prompt_tokens"))
+        completion = _to_int(usage.get("completion_tokens"))
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            cached = _to_int(details.get("cached_tokens"))
+    elif "input_tokens" in usage or "output_tokens" in usage:
+        prompt = _to_int(usage.get("input_tokens"))
+        completion = _to_int(usage.get("output_tokens"))
+        cached = _to_int(usage.get("cache_read_input_tokens"))
+        if cached is None:
+            details = usage.get("input_tokens_details")
+            if isinstance(details, dict):
+                cached = _to_int(details.get("cached_tokens"))
+
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+
+    return {"prompt": prompt, "completion": completion, "total": total, "cached": cached}
+
+
+def emit_metrics(
+    *,
+    path: str,
+    model: str | None,
+    status: int,
+    stream: bool,
+    usage: dict | None,
+    started_at: float,
+    ended_at: float,
+    first_token_at: float | None = None,
+    aborted: bool = False,
+):
+    counts = extract_usage_counts(usage)
+    total_ms = max(0.0, (ended_at - started_at) * 1000.0)
+    ttft_ms = None
+    decode_ms = None
+    if stream and first_token_at is not None:
+        ttft_ms = max(0.0, (first_token_at - started_at) * 1000.0)
+        decode_ms = max(0.0, (ended_at - first_token_at) * 1000.0)
+
+    payload = {
+        "endpoint": path.split("?", 1)[0],
+        "model": model,
+        "status": status,
+        "stream": stream,
+        "prompt": counts["prompt"],
+        "completion": counts["completion"],
+        "total": counts["total"],
+        "cached": counts["cached"],
+        "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+        "decode_ms": round(decode_ms, 1) if decode_ms is not None else None,
+        "total_ms": round(total_ms, 1),
+        "aborted": aborted,
+    }
+    print(f"{METRICS_PREFIX}{json.dumps(payload, ensure_ascii=False)}", flush=True)
 
 
 def is_logged_endpoint(method: str, path: str) -> bool:
@@ -238,9 +340,15 @@ class StreamLogCollector:
         self.content_chunks: list[str] = []
         self.tool_names: list[str] = []
         self.usage: dict = {}
+        self.model: str | None = None
+        self.first_token_at: float | None = None
         self.raw_fallback: list[str] = []
         self._collected_chars = 0
         self._event_count = 0
+
+    def _mark_first_token(self):
+        if self.first_token_at is None:
+            self.first_token_at = time.monotonic()
 
     def _append_bounded(self, bucket: list[str], text: str):
         if not text or self._collected_chars >= MAX_STREAM_LOG_CHARS:
@@ -268,8 +376,11 @@ class StreamLogCollector:
         if not isinstance(data, dict):
             return
 
+        if not self.model and isinstance(data.get("model"), str) and data["model"].strip():
+            self.model = data["model"].strip()
+
         if isinstance(data.get("usage"), dict):
-            self.usage.update(data["usage"])
+            _merge_usage(self.usage, data["usage"])
 
         # OpenAI /v1/chat/completions stream chunk
         choices = data.get("choices")
@@ -277,13 +388,16 @@ class StreamLogCollector:
             delta = choices[0].get("delta") or {}
             if isinstance(delta, dict):
                 r = delta.get("reasoning") or delta.get("reasoning_content")
-                if isinstance(r, str):
+                if isinstance(r, str) and r:
+                    self._mark_first_token()
                     self._append_bounded(self.reasoning_chunks, r)
                 c = delta.get("content")
-                if isinstance(c, str):
+                if isinstance(c, str) and c:
+                    self._mark_first_token()
                     self._append_bounded(self.content_chunks, c)
                 for tc in delta.get("tool_calls") or []:
                     if isinstance(tc, dict):
+                        self._mark_first_token()
                         fn = tc.get("function") or {}
                         name = fn.get("name")
                         if name and str(name) not in self.tool_names:
@@ -295,43 +409,55 @@ class StreamLogCollector:
         if etype == "content_block_delta":
             delta = data.get("delta") or {}
             dtype = delta.get("type")
-            if dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+            if dtype == "thinking_delta" and isinstance(delta.get("thinking"), str) and delta["thinking"]:
+                self._mark_first_token()
                 self._append_bounded(self.reasoning_chunks, delta["thinking"])
-            elif dtype == "text_delta" and isinstance(delta.get("text"), str):
+            elif dtype == "text_delta" and isinstance(delta.get("text"), str) and delta["text"]:
+                self._mark_first_token()
                 self._append_bounded(self.content_chunks, delta["text"])
+            elif dtype == "input_json_delta" and delta.get("partial_json"):
+                self._mark_first_token()
             return
         if etype == "content_block_start":
             block = data.get("content_block") or {}
             if block.get("type") == "tool_use" and block.get("name"):
+                self._mark_first_token()
                 self.tool_names.append(str(block["name"]))
             return
         if etype == "message_start":
             msg = data.get("message") or {}
+            if not self.model and isinstance(msg.get("model"), str) and msg["model"].strip():
+                self.model = msg["model"].strip()
             if isinstance(msg.get("usage"), dict):
-                self.usage.update(msg["usage"])
+                _merge_usage(self.usage, msg["usage"])
             return
         if etype == "message_delta":
             if isinstance(data.get("usage"), dict):
-                self.usage.update(data["usage"])
+                _merge_usage(self.usage, data["usage"])
             return
 
         # OpenAI /v1/responses SSE events
-        if etype == "response.output_text.delta" and isinstance(data.get("delta"), str):
+        if etype == "response.output_text.delta" and isinstance(data.get("delta"), str) and data["delta"]:
+            self._mark_first_token()
             self._append_bounded(self.content_chunks, data["delta"])
             return
         if etype in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta"):
-            if isinstance(data.get("delta"), str):
+            if isinstance(data.get("delta"), str) and data["delta"]:
+                self._mark_first_token()
                 self._append_bounded(self.reasoning_chunks, data["delta"])
             return
         if etype == "response.output_item.added":
             item = data.get("item") or {}
             if item.get("type") == "function_call" and item.get("name"):
+                self._mark_first_token()
                 self.tool_names.append(str(item["name"]))
             return
         if etype == "response.completed":
             resp_obj = data.get("response") or {}
+            if not self.model and isinstance(resp_obj.get("model"), str) and resp_obj["model"].strip():
+                self.model = resp_obj["model"].strip()
             if isinstance(resp_obj.get("usage"), dict):
-                self.usage.update(resp_obj["usage"])
+                _merge_usage(self.usage, resp_obj["usage"])
             return
 
     def render(self, head_chars: int = 180, tail_chars: int = 180) -> str:
@@ -358,6 +484,16 @@ def make_handler(upstream_port: int):
             # 기본 http.server 콘솔 로그 억제 (필요한 페이로드만 명시적으로 출력)
             return
 
+        def handle(self):
+            try:
+                super().handle()
+            except (ConnectionResetError, BrokenPipeError) as exc:
+                self.close_connection = True
+                print(
+                    f"⚠️ [PROXY] Client disconnected ({exc.__class__.__name__}: {exc})",
+                    flush=True,
+                )
+
         def _write_chunk(self, data: bytes):
             if not data:
                 return
@@ -371,6 +507,7 @@ def make_handler(upstream_port: int):
             should_log = is_logged_endpoint(method, self.path)
 
             body = self.rfile.read(length) if length > 0 else b""
+            request_model = extract_request_model(body) if should_log else None
 
             if should_log:
                 decoded = body.decode("utf-8", errors="replace")
@@ -383,6 +520,7 @@ def make_handler(upstream_port: int):
             if method in ("POST", "PUT", "PATCH"):
                 req_headers["Content-Length"] = str(len(body))
 
+            started_at = time.monotonic()
             conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
             try:
                 conn.request(
@@ -414,6 +552,7 @@ def make_handler(upstream_port: int):
 
                     collector = StreamLogCollector() if should_log else None
                     line_buf = ""
+                    aborted = False
 
                     try:
                         if is_sse:
@@ -440,9 +579,14 @@ def make_handler(upstream_port: int):
                                     )
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        aborted = True
+                        print(
+                            f"⚠️ [PROXY] Stream aborted by client ({method} {self.path}: {exc.__class__.__name__}: {exc})",
+                            flush=True,
+                        )
                     finally:
+                        ended_at = time.monotonic()
                         if collector is not None:
                             if line_buf:
                                 collector.feed_sse_line(line_buf)
@@ -451,22 +595,61 @@ def make_handler(upstream_port: int):
                                 f"\n[RESPONSE] {method} {self.path} ({status}, stream)\n{summary}",
                                 flush=True,
                             )
+                            emit_metrics(
+                                path=self.path,
+                                model=request_model or collector.model,
+                                status=status,
+                                stream=True,
+                                usage=collector.usage,
+                                started_at=started_at,
+                                ended_at=ended_at,
+                                first_token_at=collector.first_token_at,
+                                aborted=aborted,
+                            )
                     return
 
                 resp_body = resp.read()
+                ended_at = time.monotonic()
                 if should_log:
                     resp_decoded = resp_body.decode("utf-8", errors="replace")
                     resp_formatted = format_chat_response_log(resp_decoded, head_chars=180, tail_chars=180)
                     print(f"\n[RESPONSE] {method} {self.path} ({status})\n{resp_formatted}", flush=True)
+                    resp_usage = None
+                    resp_model = None
+                    try:
+                        parsed_resp = json.loads(resp_decoded)
+                        if isinstance(parsed_resp, dict):
+                            if isinstance(parsed_resp.get("usage"), dict):
+                                resp_usage = parsed_resp["usage"]
+                            if isinstance(parsed_resp.get("model"), str) and parsed_resp["model"].strip():
+                                resp_model = parsed_resp["model"].strip()
+                    except Exception:
+                        pass
+                    emit_metrics(
+                        path=self.path,
+                        model=request_model or resp_model,
+                        status=status,
+                        stream=False,
+                        usage=resp_usage,
+                        started_at=started_at,
+                        ended_at=ended_at,
+                    )
 
-                self.send_response(status)
-                for k, v in resp_headers:
-                    if k.lower() not in HOP_BY_HOP_HEADERS:
-                        self.send_header(k, v)
-                self.send_header("Content-Length", str(len(resp_body)))
-                self.end_headers()
-                if resp_body:
-                    self.wfile.write(resp_body)
+                try:
+                    self.send_response(status)
+                    for k, v in resp_headers:
+                        if k.lower() not in HOP_BY_HOP_HEADERS:
+                            self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(resp_body)))
+                    self.end_headers()
+                    if resp_body:
+                        self.wfile.write(resp_body)
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    self.close_connection = True
+                    print(
+                        f"⚠️ [PROXY] Client disconnected during response ({method} {self.path}: {exc.__class__.__name__}: {exc})",
+                        flush=True,
+                    )
             except Exception as exc:
                 msg = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
                 try:
