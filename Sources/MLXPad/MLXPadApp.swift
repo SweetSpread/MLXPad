@@ -974,6 +974,13 @@ final class MLXServerStore: ObservableObject {
                 if let kv = memOpts.kvBits {
                     lines.append("      --kv-bits \(kv)")
                 }
+                let isGlimmerModel = modelName.lowercased().contains("glimmer")
+                    || (modelMetadata[modelName]?.modelType?.lowercased().contains("glimmer") == true)
+                if isGlimmerModel {
+                    lines.append("      --chat-template-args '{\"reasoning_effort\":\"low\",\"reasoning_strength\":\"low\"}'")
+                } else {
+                    lines.append("      --chat-template-args '{\"enable_thinking\":false}'")
+                }
                 lines.append("      --host 127.0.0.1")
                 lines.append("      --port ${PORT}")
             } else {

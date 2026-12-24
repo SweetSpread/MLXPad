@@ -15,6 +15,7 @@
 - **Adaptive Memory Protection (`Auto` / `Manual`):** Automatically scales `--prefill-step-size`, `--prompt-cache-size` (`mlx_lm`), and `--kv-bits` based on model + drafter size relative to total RAM (skipping `--kv-bits` on `mlx_vlm` when paired with a drafter), with manual overrides in the UI popover.
 - **Real-Time Memory & Pressure Monitor:** Live tracking of RAM usage, compressed memory, Swap, and macOS kernel memory pressure (`Normal` / `Warning` / `Critical`).
 - **Built-In Streaming Request Logging Proxy (`:18080`):** Real-time chunked SSE passthrough (`stream: true`) with formatted head/tail previews for `/v1/chat/completions`, `/v1/messages` (Anthropic), and `/v1/responses` (OpenAI Responses), including reasoning/thinking blocks, tool calls, and cached token usage.
+- **Default Reasoning Off (with `glimmer` Fallback):** Requests without explicit reasoning settings default to reasoning disabled (`enable_thinking: false`) for both `mlx_lm server` and the `:18080` proxy. For `glimmer` models (which cannot disable reasoning), the default effort level is set to `low` (`reasoning_effort` / `reasoning_strength`).
 - **Token Usage & Decode Speed Monitor (`:18080`):** Displays last-request token usage (`In` / `Out`, cached tokens), streaming decode speed (`~tok/s` measured after first token), and cumulative session totals with a per-model breakdown popover, TTFT display, reset control, and menu bar summary for requests routed through the `:18080` proxy.
 - **Native Bilingual UI:** Automatically adapts to macOS system language (`English` / `한국어`).
 

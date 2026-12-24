@@ -13,6 +13,10 @@ All notable changes to **MLXPad** will be documented in this file.
   - Added a one-line token usage summary in the menu bar popover once requests are recorded.
 
 ### Changed
+- **Default Reasoning Disabled When Omitted (`Resources/request_logger_proxy.py`, `Sources/MLXPad/MLXPadApp.swift`):**
+  - Defaulted requests without explicit reasoning settings to reasoning disabled (`enable_thinking: false`, `chat_template_kwargs.enable_thinking: false`) via the `:18080` proxy and passed `--chat-template-args '{"enable_thinking":false}'` to `mlx_lm server`.
+  - For `glimmer` models (which cannot disable reasoning), defaulted omitted reasoning settings to `low` (`reasoning_effort: "low"`, or `reasoning: {"effort": "low"}` for `/v1/responses`, plus `reasoning_effort` / `reasoning_strength: "low"` in `chat_template_kwargs` / `--chat-template-args`).
+  - Left requests that explicitly provide reasoning parameters unchanged (`enable_thinking`, `reasoning`, `reasoning_effort`, `reasoning_strength`, `thinking`, `thinking_budget`).
 - **Concise Proxy Disconnect Warnings (`Resources/request_logger_proxy.py`):**
   - Replaced noisy multi-line Python tracebacks on `ConnectionResetError` / `BrokenPipeError` (e.g., idle keep-alive client disconnects or aborted streams/responses) with clear single-line `⚠️ [PROXY]` warnings and guarded non-streaming response writes against dead sockets.
 

@@ -18,6 +18,7 @@
 - **메모리 보호 (`Auto` / `Manual`):** 전체 RAM 대비 모델+Drafter 크기 비율에 따라 `--prefill-step-size`, `--prompt-cache-size`(`mlx_lm`), `--kv-bits`를 자동 조정하며(`mlx_vlm` + Drafter 조합에서는 `--kv-bits` 제외), 설정 팝오버에서 수동으로 지정할 수 있습니다.
 - **실시간 메모리 및 압력 모니터링:** 통합 메모리(RAM) 사용량, 압축 메모리, Swap 용량 및 macOS 커널 메모리 압박도(`정상` / `주의` / `위험`)를 실시간으로 표시합니다.
 - **내장 스트리밍 요청 로깅 프록시 (`:18080`):** SSE 스트리밍(`stream: true`)을 실시간으로 중계하면서 `/v1/chat/completions`, `/v1/messages`(Anthropic), `/v1/responses`(OpenAI Responses)의 요청 본문과 응답(추론/thinking, tool calls, cached tokens 포함)을 요약해 실시간 로그 뷰어에서 확인할 수 있습니다.
+- **기본 추론 미사용 (`glimmer` 예외):** 추론 사용 여부나 강도 설정값이 들어오지 않은 요청은 기본적으로 추론 미사용(`enable_thinking: false`)으로 처리됩니다(`mlx_lm server` 및 `:18080` 프록시). 추론 자체 종료를 지원하지 않는 `glimmer` 모델은 기본 추론 레벨을 `low`(`reasoning_effort` / `reasoning_strength`)로 설정합니다.
 - **토큰 사용량 및 생성 속도 모니터링 (`:18080`):** `:18080` 프록시 경유 요청을 대상으로 마지막 요청 토큰(`In` / `Out`, 캐시 히트 포함), 스트리밍 디코드 속도(`~tok/s`, 첫 토큰 이후 기준), 세션 누적량 및 모델별 상세 팝오버(TTFT·초기화 포함)와 메뉴바 요약을 실시간으로 표시합니다.
 - **한/영 자동 UI 전환:** macOS 시스템 언어 설정에 따라 한국어와 영어를 자동으로 지원합니다.
 

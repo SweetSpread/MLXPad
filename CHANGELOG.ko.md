@@ -13,6 +13,10 @@
   - 집계된 요청이 있을 때 메뉴바 메뉴에도 한 줄 토큰 요약을 표시합니다.
 
 ### 변경됨 (Changed)
+- **추론 설정 미지정 시 기본 추론 미사용 (`Resources/request_logger_proxy.py`, `Sources/MLXPad/MLXPadApp.swift`):**
+  - 추론 사용 여부 및 관련 설정값이 들어오지 않은 요청의 기본값을 추론 미사용(`enable_thinking: false`, `chat_template_kwargs.enable_thinking: false`)으로 변경하고, `mlx_lm server` 실행 시 `--chat-template-args '{"enable_thinking":false}'`를 전달하도록 수정했습니다.
+  - 추론 자체 종료를 지원하지 않는 `glimmer` 모델은 추론 설정값이 없을 때 기본 추론 레벨을 `low`(`reasoning_effort: "low"`, `/v1/responses`는 `reasoning: {"effort": "low"}`, 템플릿 인자 `reasoning_effort` / `reasoning_strength: "low"`)로 설정합니다.
+  - `enable_thinking`, `reasoning`, `reasoning_effort`, `reasoning_strength`, `thinking`, `thinking_budget` 중 하나라도 명시된 요청은 원본 그대로 통과합니다.
 - **프록시 연결 종료 로그 간소화 (`Resources/request_logger_proxy.py`):**
   - keep-alive 대기 중 클라이언트 연결 종료나 스트리밍/응답 전송 중단으로 발생하는 `ConnectionResetError` / `BrokenPipeError`의 긴 파이썬 트레이스백 대신 명확한 한 줄 `⚠️ [PROXY]` 경고로 출력하고, 끊어진 소켓에 대한 비스트리밍 응답 쓰기를 안전하게 보호했습니다.
 

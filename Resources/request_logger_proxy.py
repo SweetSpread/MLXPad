@@ -28,6 +28,73 @@ LOGGED_ENDPOINT_PREFIXES = (
 MAX_STREAM_LOG_CHARS = 64_000
 METRICS_PREFIX = "[MLXPad-METRICS] "
 
+REASONING_REQUEST_KEYS = (
+    "enable_thinking",
+    "reasoning",
+    "reasoning_effort",
+    "reasoning_strength",
+    "thinking",
+    "thinking_budget",
+)
+CHAT_TEMPLATE_REASONING_KEYS = (
+    "enable_thinking",
+    "reasoning",
+    "reasoning_effort",
+    "reasoning_strength",
+    "thinking",
+    "thinking_budget",
+)
+
+
+def is_glimmer_model(model: str | None) -> bool:
+    return isinstance(model, str) and "glimmer" in model.lower()
+
+
+def has_explicit_reasoning_setting(data: dict) -> bool:
+    for key in REASONING_REQUEST_KEYS:
+        if data.get(key) is not None:
+            return True
+    template_kwargs = data.get("chat_template_kwargs")
+    if isinstance(template_kwargs, dict):
+        for key in CHAT_TEMPLATE_REASONING_KEYS:
+            if template_kwargs.get(key) is not None:
+                return True
+    return False
+
+
+def apply_default_reasoning_setting(raw_body: bytes, path: str = "") -> tuple[bytes, bool]:
+    if not raw_body:
+        return raw_body, False
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        return raw_body, False
+    if not isinstance(data, dict) or has_explicit_reasoning_setting(data):
+        return raw_body, False
+
+    template_kwargs = data.get("chat_template_kwargs")
+    if is_glimmer_model(data.get("model")):
+        if path.startswith("/v1/responses"):
+            data["reasoning"] = {"effort": "low"}
+        else:
+            data["reasoning_effort"] = "low"
+        if isinstance(template_kwargs, dict):
+            template_kwargs["reasoning_effort"] = "low"
+            template_kwargs["reasoning_strength"] = "low"
+        elif template_kwargs is None:
+            data["chat_template_kwargs"] = {
+                "reasoning_effort": "low",
+                "reasoning_strength": "low",
+            }
+    else:
+        data["enable_thinking"] = False
+        if isinstance(template_kwargs, dict):
+            template_kwargs["enable_thinking"] = False
+        elif template_kwargs is None:
+            data["chat_template_kwargs"] = {"enable_thinking": False}
+
+    return json.dumps(data, ensure_ascii=False).encode("utf-8"), True
+
 
 def _to_int(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -507,6 +574,8 @@ def make_handler(upstream_port: int):
             should_log = is_logged_endpoint(method, self.path)
 
             body = self.rfile.read(length) if length > 0 else b""
+            if should_log:
+                body, _ = apply_default_reasoning_setting(body, self.path)
             request_model = extract_request_model(body) if should_log else None
 
             if should_log:
